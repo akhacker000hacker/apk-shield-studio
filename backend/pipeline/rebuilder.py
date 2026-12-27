@@ -9,9 +9,11 @@ from typing import Callable
 from ..config import (
     SHIELD_KEY_ASSET,
     SHIELD_MANIFEST_ASSET,
+    SHIELD_PROTECTION_META_ASSET,
     discover_toolchain,
 )
 from .inspector import DEX_NAME_RE
+from .manifest_protector import ManifestProtectionBundle
 from .protector import ProtectionBundle
 from .runtime_integrator import RuntimeArtifacts
 
@@ -37,11 +39,18 @@ def rebuild_apk(
     bundle: ProtectionBundle | None,
     runtime: RuntimeArtifacts | None,
     enable_dex_protection: bool,
+    manifest_bundle: ManifestProtectionBundle | None = None,
+    enable_manifest_protection: bool = False,
+    protection_meta_path: Path | None = None,
     log: Callable[[str, str], None] | None = None,
 ) -> Path:
     """
     Rebuilds APK preserving resources, assets, and native libraries, then runs zipalign.
-    Strips previous META-INF signature entries so apksigner can produce a clean signature.
+    Supports all 4 independent combinations:
+      - DEX OFF / Manifest OFF: Normal rebuilt APK
+      - DEX ON  / Manifest OFF: Runtime stub + encrypted DEX payloads + patched valid manifest
+      - DEX OFF / Manifest ON : Original DEX + original valid manifest + encrypted manifest payload
+      - DEX ON  / Manifest ON : Both DEX runtime protection + encrypted original manifest payload
     """
     copied_entries = 0
     skipped_dex = 0
@@ -56,14 +65,13 @@ def rebuild_apk(
                 skipped_sigs += 1
                 continue
 
-            if enable_dex_protection:
-                if DEX_NAME_RE.match(name):
-                    skipped_dex += 1
-                    continue
-                if name == "AndroidManifest.xml":
-                    continue
-                if name.startswith("assets/shield/"):
-                    continue
+            if enable_dex_protection and DEX_NAME_RE.match(name):
+                skipped_dex += 1
+                continue
+            if enable_dex_protection and name == "AndroidManifest.xml":
+                continue
+            if (enable_dex_protection or enable_manifest_protection) and name.startswith("assets/shield/"):
+                continue
 
             new_info = zipfile.ZipInfo(filename=name, date_time=(2024, 1, 1, 0, 0, 0))
             new_info.compress_type = _preferred_compress_type(info)
@@ -75,7 +83,7 @@ def rebuild_apk(
             copied_entries += 1
 
         if enable_dex_protection and bundle is not None and runtime is not None:
-            # Write patched binary AndroidManifest.xml.
+            # Write patched binary AndroidManifest.xml (still valid & installable for Package Manager).
             mf_info = zipfile.ZipInfo("AndroidManifest.xml", date_time=(2024, 1, 1, 0, 0, 0))
             mf_info.compress_type = zipfile.ZIP_DEFLATED
             with runtime.patched_manifest_path.open("rb") as src, zout.open(mf_info, "w") as dst:
@@ -94,24 +102,40 @@ def rebuild_apk(
                 with payload.encrypted_path.open("rb") as src, zout.open(p_info, "w") as dst:
                     shutil.copyfileobj(src, dst, length=65536)
 
-            # Write runtime manifest metadata.
+            # Write runtime manifest metadata (used by ShieldApplication on-device).
             cfg_info = zipfile.ZipInfo(SHIELD_MANIFEST_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
             cfg_info.compress_type = zipfile.ZIP_DEFLATED
             with bundle.manifest_json_path.open("rb") as src, zout.open(cfg_info, "w") as dst:
                 shutil.copyfileobj(src, dst, length=65536)
 
-            # Write build key asset.
+            # Write DEX runtime key asset (required locally on device for offline ART decryption).
             key_info = zipfile.ZipInfo(SHIELD_KEY_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
             key_info.compress_type = zipfile.ZIP_STORED
             with bundle.key_path.open("rb") as src, zout.open(key_info, "w") as dst:
                 shutil.copyfileobj(src, dst, length=65536)
 
+        if enable_manifest_protection and manifest_bundle is not None:
+            # Store encrypted original compiled AndroidManifest.xml separately.
+            # NOTE: Manifest encryption key is NEVER written into the APK.
+            mp_info = zipfile.ZipInfo(manifest_bundle.zip_entry_name, date_time=(2024, 1, 1, 0, 0, 0))
+            mp_info.compress_type = zipfile.ZIP_STORED
+            with manifest_bundle.encrypted_path.open("rb") as src, zout.open(mp_info, "w") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
+
+        if (enable_dex_protection or enable_manifest_protection) and protection_meta_path and protection_meta_path.is_file():
+            # Sanitized file-mapping metadata (zero raw encryption keys).
+            pm_info = zipfile.ZipInfo(SHIELD_PROTECTION_META_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
+            pm_info.compress_type = zipfile.ZIP_DEFLATED
+            with protection_meta_path.open("rb") as src, zout.open(pm_info, "w") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
+
     if log:
-        log(
-            "INFO",
-            f"Rebuilt unsigned APK: preserved {copied_entries} entries, "
-            f"replaced {skipped_dex} original DEX file(s), cleared {skipped_sigs} old signature entries.",
-        )
+        parts = [f"preserved {copied_entries} entries", f"cleared {skipped_sigs} old signature entries"]
+        if enable_dex_protection:
+            parts.append(f"replaced {skipped_dex} original DEX file(s)")
+        if enable_manifest_protection:
+            parts.append("attached encrypted manifest payload (root manifest stays valid)")
+        log("INFO", f"Rebuilt unsigned APK: {', '.join(parts)}.")
 
     # Validate rebuilt ZIP structure immediately.
     with zipfile.ZipFile(unsigned_apk_path, "r") as zcheck:

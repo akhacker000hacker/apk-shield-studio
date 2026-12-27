@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Callable
 
 from ..config import DEFAULT_CHUNK_SIZE, KEY_ASSET_RELATIVE, SHIELD_PAYLOAD_DIR
-from ..crypto import RepeatingXorCipher, get_cipher
-from ..models import ApkInspectionReport, KeyMetadataSummary, ProtectionSettings
+from ..crypto import PayloadRecord, XorEncryptionEngine, get_cipher
+from ..models import ApkInspectionReport, KeyMetadataSummary, ProtectionEntryMetadata, ProtectionSettings
 from .inspector import DEX_NAME_RE, dex_sort_key
 
 
@@ -34,11 +34,13 @@ class ProtectedPayload:
     encrypted_size: int
     plain_sha256: str
     encrypted_sha256: str
+    record: PayloadRecord
 
 
 @dataclass
 class ProtectionBundle:
     algorithm: str
+    key_id: str
     key: bytes
     key_sha256: str
     key_path: Path
@@ -97,17 +99,16 @@ def encrypt_dex_payloads(
     settings: ProtectionSettings,
     log: Callable[[str, str], None] | None = None,
 ) -> ProtectionBundle:
-    """Encrypts every extracted DEX file with streaming XOR and immediately verifies output."""
+    """Encrypts every extracted DEX file via centralized XorEncryptionEngine and verifies output."""
     cipher = get_cipher(settings.algorithm)
+    engine = XorEncryptionEngine(default_chunk_size=DEFAULT_CHUNK_SIZE)
     payloads_dir = work_dir / "payloads"
     payloads_dir.mkdir(parents=True, exist_ok=True)
 
-    # Always generate cryptographically random key material.
-    # (Unique per build is strongly recommended and enforced by default.)
-    key = cipher.generate_key(settings.key_length)
-    if not key:
-        raise ValueError("Generated key is empty; aborting.")
-    key_sha256 = hashlib.sha256(key).hexdigest()
+    # Always generate cryptographically random key material with an opaque key_id.
+    gen_key = engine.generate_build_key(key_length=settings.key_length, prefix="dex")
+    key = gen_key.key_bytes
+    key_sha256 = gen_key.key_sha256
 
     key_path = work_dir / "key.bin"
     key_path.write_bytes(key)
@@ -116,12 +117,13 @@ def encrypt_dex_payloads(
     if log:
         log(
             "INFO",
-            f"Generated {len(key)}-byte CSPRNG key (sha256={key_sha256[:12]}...) "
+            f"Generated {gen_key.key_length}-byte CSPRNG DEX key (key_id={gen_key.key_id}) "
             f"[{cipher.security_classification}]",
         )
 
     protected_payloads: list[ProtectedPayload] = []
     manifest_payloads: list[dict[str, object]] = []
+    entry_models: list[ProtectionEntryMetadata] = []
 
     for item in extracted:
         enc_filename = f"p_{item.index:03d}.bin"
@@ -129,22 +131,19 @@ def encrypt_dex_payloads(
         asset_rel = f"shield/payloads/{enc_filename}"
         zip_entry = f"{SHIELD_PAYLOAD_DIR}/{enc_filename}"
 
-        with item.plain_path.open("rb") as src, enc_path.open("wb") as dst:
-            result = cipher.encrypt_stream(src, dst, key, chunk_size=DEFAULT_CHUNK_SIZE)
-
-        # Immediately verify encrypted payload integrity by streaming decrypt in memory.
-        if isinstance(cipher, RepeatingXorCipher):
-            with enc_path.open("rb") as enc_src:
-                ok, reason = cipher.verify_payload_integrity(
-                    enc_src,
-                    key,
-                    expected_plain_size=item.size,
-                    expected_enc_sha256=result.output_sha256,
-                    expected_plain_sha256=item.sha256,
-                    chunk_size=DEFAULT_CHUNK_SIZE,
-                )
-            if not ok:
-                raise RuntimeError(f"Encrypted payload verification failed for {item.original_name}: {reason}")
+        record = engine.encrypt_file(
+            item.plain_path,
+            enc_path,
+            key,
+            key_id=gen_key.key_id,
+            original_filename=item.original_name,
+            protected_filename=zip_entry,
+            payload_type="dex",
+            order_index=item.index,
+            restoration_method="runtime_classloader",
+            source_meta={"original_dex_index": item.index},
+            chunk_size=DEFAULT_CHUNK_SIZE,
+        )
 
         payload = ProtectedPayload(
             index=item.index,
@@ -152,10 +151,11 @@ def encrypt_dex_payloads(
             asset_path=asset_rel,
             zip_entry_name=zip_entry,
             encrypted_path=enc_path,
-            plain_size=result.input_size,
-            encrypted_size=result.output_size,
-            plain_sha256=result.input_sha256,
-            encrypted_sha256=result.output_sha256,
+            plain_size=record.original_size,
+            encrypted_size=record.protected_size,
+            plain_sha256=record.integrity_hash,
+            encrypted_sha256=record.encrypted_sha256,
+            record=record,
         )
         protected_payloads.append(payload)
         manifest_payloads.append(
@@ -167,13 +167,30 @@ def encrypt_dex_payloads(
                 "encryptedSize": payload.encrypted_size,
                 "plainSha256": payload.plain_sha256,
                 "encryptedSha256": payload.encrypted_sha256,
+                "keyId": gen_key.key_id,
             }
+        )
+        entry_models.append(
+            ProtectionEntryMetadata(
+                original_filename=record.original_filename,
+                protected_filename=record.protected_filename,
+                original_size=record.original_size,
+                protected_size=record.protected_size,
+                algorithm=record.algorithm,
+                key_id=record.key_id,
+                integrity_hash=record.integrity_hash,
+                encrypted_sha256=record.encrypted_sha256,
+                payload_type="dex",
+                order_index=record.order_index,
+                restoration_method="runtime_classloader",
+                chunk_size=record.chunk_size,
+            )
         )
         if log:
             log(
                 "INFO",
                 f"Encrypted & verified {item.original_name} -> {zip_entry} "
-                f"({payload.encrypted_size:,} bytes, sha256={payload.encrypted_sha256[:12]}...)",
+                f"({payload.encrypted_size:,} bytes, key_id={gen_key.key_id}, sha256={payload.encrypted_sha256[:12]}...)",
             )
 
     runtime_manifest = {
@@ -182,6 +199,7 @@ def encrypt_dex_payloads(
         "securityClassification": cipher.security_classification,
         "chunkSize": DEFAULT_CHUNK_SIZE,
         "keyLength": len(key),
+        "keyId": gen_key.key_id,
         "keyAsset": KEY_ASSET_RELATIVE,
         "keySha256": key_sha256,
         "originalApplication": inspection.resolved_application_class,
@@ -199,15 +217,22 @@ def encrypt_dex_payloads(
         security_classification=cipher.security_classification,
         security_notice=cipher.security_notice,
         key_length=len(key),
+        key_id=gen_key.key_id,
         key_sha256=key_sha256,
+        dex_key_id=gen_key.key_id,
         unique_per_build=settings.unique_key_per_build,
+        dex_protected=True,
+        manifest_protected=False,
         payload_count=len(protected_payloads),
         chunk_size=DEFAULT_CHUNK_SIZE,
+        restoration_mode="runtime_classloader",
+        entries=entry_models,
         created_at=created_at,
     )
 
     return ProtectionBundle(
         algorithm=cipher.algorithm_id,
+        key_id=gen_key.key_id,
         key=key,
         key_sha256=key_sha256,
         key_path=key_path,

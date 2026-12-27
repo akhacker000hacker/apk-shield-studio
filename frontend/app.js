@@ -306,18 +306,23 @@
     dlBtn.disabled = !job.download_ready;
     dlBtn.dataset.url = job.download_url || "";
 
-    // Key metadata summary (no raw passwords or sensitive user secrets).
+    // Key & protection metadata summary (never contains raw encryption keys).
     const kmBox = $("key-meta-box");
     const kmList = $("key-meta-list");
+    const entriesWrap = $("meta-entries-wrap");
+    const entriesBody = $("meta-entries-body");
     if (job.key_metadata) {
       kmBox.classList.remove("hidden");
       kmList.innerHTML = "";
+      const km = job.key_metadata;
       const entries = [
-        ["Algorithm", job.key_metadata.algorithm],
-        ["Classification", job.key_metadata.security_classification],
-        ["Key Length", `${job.key_metadata.key_length} bytes (unique=${job.key_metadata.unique_per_build})`],
-        ["Key SHA-256", job.key_metadata.key_sha256],
-        ["Payloads", `${job.key_metadata.payload_count} DEX payload(s) @ ${fmtBytes(job.key_metadata.chunk_size)} chunks`],
+        ["Algorithm", km.algorithm],
+        ["Classification", km.security_classification],
+        ["Key Mode", km.unique_per_build ? `Unique per build (${km.key_length} bytes)` : `Static (${km.key_length} bytes)`],
+        ["Restoration Mode", km.restoration_mode || "none"],
+        ["DEX Key ID", km.dex_key_id || "—"],
+        ["Manifest Key ID", km.manifest_key_id || "—"],
+        ["Protected Entries", `${km.payload_count} payload(s) @ ${fmtBytes(km.chunk_size)} chunks`],
       ];
       for (const [k, val] of entries) {
         const dt = document.createElement("dt");
@@ -326,8 +331,56 @@
         dd.textContent = val;
         kmList.append(dt, dd);
       }
+
+      const fileEntries = km.entries || [];
+      if (fileEntries.length > 0) {
+        entriesWrap.classList.remove("hidden");
+        $("meta-entries-count").textContent = `${fileEntries.length}`;
+        entriesBody.innerHTML = "";
+        for (const e of fileEntries) {
+          const tr = document.createElement("tr");
+          const cells = [
+            { text: e.original_filename, cls: "dex-name" },
+            { text: e.protected_filename, title: `SHA-256: ${e.integrity_hash}` },
+            { text: e.key_id, title: `Encrypted SHA-256: ${e.encrypted_sha256}` },
+            { text: e.restoration_method },
+          ];
+          for (const c of cells) {
+            const td = document.createElement("td");
+            td.textContent = c.text;
+            if (c.cls) td.className = c.cls;
+            if (c.title) td.title = c.title;
+            tr.appendChild(td);
+          }
+          entriesBody.appendChild(tr);
+        }
+      } else {
+        entriesWrap.classList.add("hidden");
+      }
     } else {
       kmBox.classList.add("hidden");
+      entriesWrap.classList.add("hidden");
+    }
+
+    // Pre-install Manifest Restoration Card
+    const restoreCard = $("manifest-restore-card");
+    const restoreResult = $("manifest-restore-result");
+    const dlRestoredBtn = $("btn-download-restored");
+    if (job.manifest_restore_ready) {
+      restoreCard.classList.remove("hidden");
+      if (job.manifest_restoration && job.manifest_restoration.restored) {
+        const r = job.manifest_restoration;
+        restoreResult.classList.remove("hidden");
+        restoreResult.textContent = `Restored ${r.output_filename} (${fmtBytes(r.output_size)}) • package=${r.package_name || "?"} • AXML SHA-256=${r.restored_manifest_sha256.slice(0, 12)}…`;
+        dlRestoredBtn.classList.remove("hidden");
+        dlRestoredBtn.dataset.url = r.download_url || "";
+      } else {
+        restoreResult.classList.add("hidden");
+        dlRestoredBtn.classList.add("hidden");
+        dlRestoredBtn.dataset.url = "";
+      }
+    } else {
+      restoreCard.classList.add("hidden");
     }
 
     // Verification checks
@@ -540,8 +593,10 @@
   async function handleStartProcess() {
     if (!state.currentJob) return;
     showError("process-error", "");
+    showError("restore-error", "");
 
-    const enableDex = $("opt-enable-dex").checked && $("opt-xor-enabled").checked;
+    const enableDex = $("opt-enable-dex").checked;
+    const enableManifest = $("opt-enable-manifest").checked;
     const apkSigning = $("opt-signing").checked;
     const signingMode = $("mode-custom").checked ? "custom_keystore" : "test_keystore";
     const ackWarning = $("opt-ack-signing").checked;
@@ -556,6 +611,7 @@
 
     const settings = {
       enable_dex_protection: enableDex,
+      enable_manifest_protection: enableManifest,
       algorithm: "xor-repeating-v1",
       key_length: parseInt($("opt-key-length").value, 10) || 32,
       unique_key_per_build: $("opt-unique-key").checked,
@@ -603,6 +659,33 @@
     } catch (err) {
       $("btn-start-process").disabled = false;
       showError("process-error", err.message);
+    }
+  }
+
+  async function handleRestoreManifest() {
+    if (!state.currentJob) return;
+    showError("restore-error", "");
+    const btn = $("btn-restore-manifest");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Restoring…";
+    try {
+      const report = await apiJson(`/api/jobs/${state.currentJob.job_id}/restore-manifest`, {
+        method: "POST",
+      });
+      const updated = await apiJson(`/api/jobs/${state.currentJob.job_id}`);
+      const logResp = await apiJson(`/api/jobs/${state.currentJob.job_id}/logs?offset=${state.logs.length}`);
+      if (logResp.logs?.length) {
+        state.logs.push(...logResp.logs);
+        renderLogs();
+      }
+      updated.manifest_restoration = report;
+      applyJob(updated);
+    } catch (err) {
+      showError("restore-error", err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
     }
   }
 
@@ -671,21 +754,66 @@
     });
 
     const syncSettingsVisibility = () => {
-      const dexOn = $("opt-enable-dex").checked && $("opt-xor-enabled").checked;
-      $("key-length-row").classList.toggle("hidden", !dexOn);
+      const dexOn = $("opt-enable-dex").checked;
+      const manifestOn = $("opt-enable-manifest").checked;
+      const anyXor = dexOn || manifestOn;
+      $("key-length-row").classList.toggle("hidden", !anyXor);
+      $("xor-manifest-compat-note").classList.toggle("hidden", !manifestOn);
+
+      const badge = $("xor-protection-badge");
+      let statusText = "Unprotected (Normal APK)";
+      let restoreText = "None";
+      let badgeCls = "pill pill-not_performed";
+
+      if (dexOn && manifestOn) {
+        statusText = "DEX + Manifest XOR";
+        restoreText = "Runtime ClassLoader + Pre-install rebuild";
+        badgeCls = "pill pill-pass";
+      } else if (dexOn) {
+        statusText = "DEX XOR Only";
+        restoreText = "Runtime ClassLoader";
+        badgeCls = "pill pill-pass";
+      } else if (manifestOn) {
+        statusText = "Manifest XOR Only";
+        restoreText = "Pre-install rebuild";
+        badgeCls = "pill pill-info";
+      }
+
+      badge.textContent = statusText;
+      badge.className = badgeCls;
+      $("xor-stat-status").textContent = statusText;
+      $("xor-stat-restore").textContent = restoreText;
+      $("xor-stat-keymode").textContent = $("opt-unique-key").checked ? "Unique per build" : "Static";
+      $("xor-stat-integrity").textContent = $("opt-integrity").checked ? "Enabled" : "Disabled";
+
       const signOn = $("opt-signing").checked;
       $("signing-box").classList.toggle("hidden", !signOn);
       $("custom-ks-fields").classList.toggle("hidden", !$("mode-custom").checked);
     };
-    ["opt-enable-dex", "opt-xor-enabled", "opt-signing", "mode-test", "mode-custom"].forEach((id) => {
+    [
+      "opt-enable-dex",
+      "opt-enable-manifest",
+      "opt-unique-key",
+      "opt-integrity",
+      "opt-signing",
+      "mode-test",
+      "mode-custom",
+    ].forEach((id) => {
       $(id).addEventListener("change", syncSettingsVisibility);
     });
     syncSettingsVisibility();
 
     $("btn-start-process").addEventListener("click", handleStartProcess);
+    $("btn-restore-manifest").addEventListener("click", handleRestoreManifest);
 
     $("btn-download").addEventListener("click", () => {
       const url = $("btn-download").dataset.url;
+      if (!url) return;
+      window.location.href = url;
+    });
+
+    $("btn-download-restored").addEventListener("click", () => {
+      const url = $("btn-download-restored").dataset.url;
       if (!url) return;
       window.location.href = url;
     });

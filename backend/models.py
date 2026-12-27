@@ -88,6 +88,7 @@ class ApkInspectionReport(BaseModel):
 
 class ProtectionSettings(BaseModel):
     enable_dex_protection: bool = True
+    enable_manifest_protection: bool = False
     algorithm: Literal["xor-repeating-v1"] = "xor-repeating-v1"
     key_length: int = Field(default=32, ge=8, le=256)
     unique_key_per_build: bool = True
@@ -120,16 +121,54 @@ class VerificationReport(BaseModel):
     checks: list[VerificationCheck] = Field(default_factory=list)
 
 
+class ProtectionEntryMetadata(BaseModel):
+    """Sanitized file-mapping entry (never contains raw encryption keys)."""
+
+    original_filename: str
+    protected_filename: str
+    original_size: int
+    protected_size: int
+    algorithm: str
+    key_id: str
+    integrity_hash: str
+    encrypted_sha256: str
+    payload_type: Literal["dex", "manifest_axml", "xml", "binary"]
+    order_index: int
+    restoration_method: Literal["runtime_classloader", "pre_install_rebuild", "none"]
+    chunk_size: int
+
+
 class KeyMetadataSummary(BaseModel):
     algorithm: str
     security_classification: str
     security_notice: str
     key_length: int
-    key_sha256: str
+    key_id: str | None = None
+    key_sha256: str | None = None
+    dex_key_id: str | None = None
+    manifest_key_id: str | None = None
     unique_per_build: bool
+    dex_protected: bool = False
+    manifest_protected: bool = False
     payload_count: int
     chunk_size: int
+    restoration_mode: str = "none"
+    manifest_compatibility_note: str | None = None
+    entries: list[ProtectionEntryMetadata] = Field(default_factory=list)
     created_at: str
+
+
+class ManifestRestorationReport(BaseModel):
+    restored: bool
+    output_filename: str
+    output_size: int
+    output_sha256: str
+    restored_manifest_sha256: str
+    restored_manifest_size: int
+    package_name: str | None = None
+    application_class: str | None = None
+    key_id: str
+    download_url: str | None = None
 
 
 class LogEntry(BaseModel):
@@ -154,6 +193,8 @@ class JobResponse(BaseModel):
     settings: dict[str, Any] | None = None
     key_metadata: KeyMetadataSummary | None = None
     verification: VerificationReport | None = None
+    manifest_restoration: ManifestRestorationReport | None = None
     download_ready: bool = False
     download_url: str | None = None
+    manifest_restore_ready: bool = False
     log_count: int = 0

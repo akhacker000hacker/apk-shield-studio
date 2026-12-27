@@ -182,21 +182,52 @@
           </div>
 
           <div class="settings-grid">
-            <label class="toggle-row" for="opt-enable-dex">
-              <div class="toggle-copy">
-                <span class="toggle-title">Enable DEX protection</span>
-                <span class="toggle-desc">Extract and replace all root <code>classes*.dex</code> files with encrypted payloads and runtime stub.</span>
+            <div class="xor-section-card" id="xor-section-card">
+              <div class="xor-section-header">
+                <h3>XOR ENCRYPTION</h3>
+                <span class="pill pill-pass" id="xor-protection-badge">DEX XOR Only</span>
               </div>
-              <input type="checkbox" id="opt-enable-dex" class="switch" checked />
-            </label>
 
-            <label class="toggle-row" for="opt-xor-enabled">
-              <div class="toggle-copy">
-                <span class="toggle-title">XOR obfuscation (<code>xor-repeating-v1</code>)</span>
-                <span class="toggle-desc">Streaming 64 KiB chunked transformation. Obfuscation only, not cryptographic secrecy.</span>
+              <label class="xor-option-row" for="opt-enable-dex">
+                <input type="checkbox" id="opt-enable-dex" class="xor-check" checked />
+                <div class="toggle-copy">
+                  <span class="toggle-title">DEX XOR Protection</span>
+                  <span class="toggle-desc">
+                    Dynamically detects and encrypts every <code>classes*.dex</code> payload with runtime ClassLoader restoration and multidex order preservation.
+                  </span>
+                </div>
+              </label>
+
+              <label class="xor-option-row" for="opt-enable-manifest">
+                <input type="checkbox" id="opt-enable-manifest" class="xor-check" />
+                <div class="toggle-copy">
+                  <span class="toggle-title">AndroidManifest.xml XOR Protection</span>
+                  <span class="toggle-desc">
+                    Encrypts the compiled <code>AndroidManifest.xml</code> into a separate protected payload with a server-side key for pre-install restoration.
+                    The root manifest stays valid so Android Package Manager can parse &amp; install the APK.
+                  </span>
+                </div>
+              </label>
+
+              <div class="xor-status-box" id="xor-status-box">
+                <dl class="kv-list mono">
+                  <dt>Algorithm</dt>
+                  <dd id="xor-stat-algo">Repeating-key XOR (xor-repeating-v1)</dd>
+                  <dt>Key mode</dt>
+                  <dd id="xor-stat-keymode">Unique per build</dd>
+                  <dt>Integrity check</dt>
+                  <dd id="xor-stat-integrity">Enabled</dd>
+                  <dt>Restoration</dt>
+                  <dd id="xor-stat-restore">Runtime ClassLoader</dd>
+                  <dt>Status</dt>
+                  <dd id="xor-stat-status" class="accent-text">DEX XOR Only</dd>
+                </dl>
+                <p class="xor-compat-note hidden" id="xor-manifest-compat-note">
+                  Runtime manifest decryption is not possible on Android because Package Manager parses <code>AndroidManifest.xml</code> before app startup.
+                  Use the pre-install restoration action in the Output panel to rebuild a signed APK containing the original compiled manifest.
+                </p>
               </div>
-              <input type="checkbox" id="opt-xor-enabled" class="switch" checked />
-            </label>
+            </div>
 
             <div class="select-row" id="key-length-row">
               <div class="toggle-copy">
@@ -357,10 +388,49 @@
 
           <div class="key-meta-box hidden" id="key-meta-box">
             <div class="sub-header">
-              <h3>Key Metadata (Server Summary)</h3>
+              <h3>Key &amp; Protection Metadata (No Raw Keys)</h3>
               <span class="warn-chip">OBFUSCATION_ONLY</span>
             </div>
             <dl class="kv-list mono" id="key-meta-list"></dl>
+
+            <div class="sub-section hidden" id="meta-entries-wrap">
+              <div class="sub-header">
+                <h3>Protected File Mapping</h3>
+                <span class="mono-meta" id="meta-entries-count">0</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Original</th>
+                      <th>Protected</th>
+                      <th>Key ID</th>
+                      <th>Restoration</th>
+                    </tr>
+                  </thead>
+                  <tbody id="meta-entries-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="restore-card hidden" id="manifest-restore-card">
+            <div class="restore-copy">
+              <div class="restore-title">Pre-Install Manifest Restoration</div>
+              <div class="restore-sub">
+                Decrypts <code>AndroidManifest.axml.xor</code> with the isolated server-side key, verifies SHA-256, restores the original compiled manifest, and re-signs a fresh installable APK.
+              </div>
+              <div class="restore-result hidden mono" id="manifest-restore-result"></div>
+            </div>
+            <div class="restore-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-restore-manifest">
+                Restore Original Manifest &amp; Sign
+              </button>
+              <button type="button" class="btn btn-primary btn-sm hidden" id="btn-download-restored">
+                Download Restored APK
+              </button>
+            </div>
+            <div class="inline-alert inline-alert-error hidden" id="restore-error" role="alert"></div>
           </div>
 
           <div class="sub-section">

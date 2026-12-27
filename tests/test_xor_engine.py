@@ -120,5 +120,106 @@ class TestXorEngine(unittest.TestCase):
         self.assertIn("DEX magic", msg)
 
 
+class TestCentralizedXorEngine(unittest.TestCase):
+    def setUp(self) -> None:
+        from backend.crypto import XorEncryptionEngine
+
+        self.engine = XorEncryptionEngine(default_chunk_size=19)  # odd chunk size to stress alignment
+
+    def test_binary_empty_file_safe(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            src = t / "empty.bin"
+            enc = t / "empty.xor"
+            dec = t / "empty.dec"
+            src.write_bytes(b"")
+
+            key = self.engine.generate_build_key(24, prefix="bin")
+            rec = self.engine.encrypt_file(
+                src,
+                enc,
+                key.key_bytes,
+                key_id=key.key_id,
+                original_filename="empty.bin",
+                protected_filename="assets/empty.xor",
+                payload_type="binary",
+                order_index=0,
+            )
+            self.assertEqual(rec.original_size, 0)
+            self.assertEqual(rec.protected_size, 0)
+            self.assertTrue(rec.key_id.startswith("bin-"))
+            self.engine.decrypt_file(enc, dec, key.key_bytes, expected_record=rec)
+            self.assertEqual(dec.read_bytes(), b"")
+
+    def test_text_xml_and_binary_axml_round_trip(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            key = self.engine.generate_build_key(31, prefix="manifest")
+
+            # Text XML payload
+            xml_src = t / "sample.xml"
+            xml_enc = t / "sample.xml.xor"
+            xml_dec = t / "sample.xml.dec"
+            xml_bytes = b'<?xml version="1.0" encoding="utf-8"?><manifest package="com.example.test"/>'
+            xml_src.write_bytes(xml_bytes)
+
+            xml_rec = self.engine.encrypt_file(
+                xml_src,
+                xml_enc,
+                key.key_bytes,
+                key_id=key.key_id,
+                original_filename="sample.xml",
+                protected_filename="sample.xml.xor",
+                payload_type="xml",
+                order_index=0,
+            )
+            self.assertNotEqual(xml_enc.read_bytes(), xml_bytes)
+            self.engine.decrypt_file(xml_enc, xml_dec, key.key_bytes, expected_record=xml_rec)
+            self.assertEqual(xml_dec.read_bytes(), xml_bytes)
+
+            # Binary AXML payload (RES_XML_TYPE = 0x0003 LE)
+            axml_src = t / "AndroidManifest.xml"
+            axml_enc = t / "AndroidManifest.axml.xor"
+            axml_dec = t / "AndroidManifest.axml.dec"
+            axml_bytes = b"\x03\x00\x08\x00" + b"\x40\x00\x00\x00" + os.urandom(2048)
+            axml_src.write_bytes(axml_bytes)
+
+            axml_rec = self.engine.encrypt_file(
+                axml_src,
+                axml_enc,
+                key.key_bytes,
+                key_id=key.key_id,
+                original_filename="AndroidManifest.xml",
+                protected_filename="AndroidManifest.axml.xor",
+                payload_type="manifest_axml",
+                order_index=1,
+                restoration_method="pre_install_rebuild",
+                source_meta={"compress_type": 8},
+            )
+            self.assertEqual(axml_rec.restoration_method, "pre_install_rebuild")
+            self.assertEqual(axml_rec.order_index, 1)
+            self.assertNotIn(key.key_bytes.hex(), str(axml_rec.as_dict()))
+            self.engine.decrypt_file(axml_enc, axml_dec, key.key_bytes, expected_record=axml_rec)
+            self.assertEqual(axml_dec.read_bytes(), axml_bytes)
+
+            # Tampered ciphertext must fail loudly
+            tampered = bytearray(axml_enc.read_bytes())
+            tampered[10] ^= 0xFF
+            axml_enc.write_bytes(bytes(tampered))
+            ok, msg = self.engine.verify_encrypted_file(axml_enc, key.key_bytes, axml_rec)
+            self.assertFalse(ok)
+            self.assertIn("SHA-256", msg)
+
+    def test_invalid_key_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.engine.generate_build_key(0)
+        with self.assertRaises(ValueError):
+            self.engine.encrypt_stream(io.BytesIO(b"abc"), io.BytesIO(), b"")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

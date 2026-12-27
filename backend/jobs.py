@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    DEFAULT_CHUNK_SIZE,
     JOB_RETENTION_MINUTES,
     JOBS_DIR,
     WORKER_THREADS,
 )
+from .crypto import OBFUSCATION_NOTICE, PayloadRecord
 from .models import (
     STAGE_LABELS,
     STAGE_PERCENT,
@@ -22,10 +24,17 @@ from .models import (
     JobStage,
     KeyMetadataSummary,
     LogEntry,
+    ManifestRestorationReport,
+    ProtectionEntryMetadata,
     ProtectionSettings,
     VerificationReport,
 )
 from .pipeline.inspector import inspect_apk
+from .pipeline.manifest_protector import (
+    MANIFEST_COMPATIBILITY_NOTICE,
+    protect_manifest_payload,
+    restore_manifest_apk,
+)
 from .pipeline.protector import encrypt_dex_payloads, extract_all_dex_files
 from .pipeline.rebuilder import rebuild_apk
 from .pipeline.runtime_integrator import prepare_runtime_component
@@ -61,6 +70,10 @@ class JobRecord:
     key_metadata: KeyMetadataSummary | None = None
     verification: VerificationReport | None = None
     output_apk_path: Path | None = None
+    manifest_key_path: Path | None = None
+    manifest_record: PayloadRecord | None = None
+    manifest_restoration: ManifestRestorationReport | None = None
+    restored_apk_path: Path | None = None
     logs: list[LogEntry] = field(default_factory=list)
     version: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -95,6 +108,12 @@ class JobRecord:
             download_ready = (
                 self.status == "completed" and verified and file_exists
             )
+            manifest_restore_ready = bool(
+                download_ready
+                and self.manifest_record is not None
+                and self.manifest_key_path is not None
+                and self.manifest_key_path.is_file()
+            )
             return JobResponse(
                 job_id=self.job_id,
                 status=self.status,  # type: ignore[arg-type]
@@ -110,8 +129,10 @@ class JobRecord:
                 settings=self.settings,
                 key_metadata=self.key_metadata,
                 verification=self.verification,
+                manifest_restoration=self.manifest_restoration,
                 download_ready=download_ready,
                 download_url=f"/api/jobs/{self.job_id}/download" if download_ready else None,
+                manifest_restore_ready=manifest_restore_ready,
                 log_count=len(self.logs),
             )
 
@@ -205,10 +226,18 @@ class JobManager:
             record.error_message = None
             record.verification = None
             record.output_apk_path = None
+            record.manifest_restoration = None
+            record.restored_apk_path = None
+            record.manifest_record = None
             record.status = "queued"
             record.stage = JobStage.EXTRACTING
             record.updated_at = _utcnow()
             record.version += 1
+
+        # Remove any stale server-side manifest key from a prior build on this job.
+        if record.manifest_key_path is not None:
+            shred_and_remove_file(record.manifest_key_path)
+            record.manifest_key_path = None
 
         # Extract ephemeral credentials into closure, then wipe from model copy.
         ks_alias = settings.keystore_alias
@@ -244,6 +273,8 @@ class JobManager:
         except OSError:
             pass
 
+        server_keys_dir = record.job_dir / "keys"
+
         def make_logger(stage: JobStage):
             def _log(level: str, msg: str) -> None:
                 record.add_log(level, stage.value, msg)
@@ -264,8 +295,10 @@ class JobManager:
 
             bundle = None
             runtime = None
+            manifest_bundle = None
+            all_entries: list[ProtectionEntryMetadata] = []
 
-            # Stage 3: Extracting DEX files
+            # Stage 3: Extracting selected files
             record.set_stage(JobStage.EXTRACTING, status="processing")
             if settings.enable_dex_protection:
                 extracted = extract_all_dex_files(
@@ -273,9 +306,13 @@ class JobManager:
                     work_dir / "extracted_dex",
                     log=make_logger(JobStage.EXTRACTING),
                 )
+            else:
+                extracted = []
+                record.add_log("INFO", JobStage.EXTRACTING.value, "DEX XOR protection disabled; original DEX files will be preserved untouched.")
 
-                # Stage 4: Encrypting DEX payloads
-                record.set_stage(JobStage.ENCRYPTING, status="processing")
+            # Stage 4: Encrypting selected payloads (DEX and/or AndroidManifest.xml independently)
+            record.set_stage(JobStage.ENCRYPTING, status="processing")
+            if settings.enable_dex_protection:
                 bundle = encrypt_dex_payloads(
                     extracted=extracted,
                     work_dir=work_dir / "protected",
@@ -283,24 +320,106 @@ class JobManager:
                     settings=settings,
                     log=make_logger(JobStage.ENCRYPTING),
                 )
-                with record.lock:
-                    record.key_metadata = bundle.key_metadata
-                self._persist_key_metadata(record, bundle.key_metadata)
-
+                all_entries.extend(bundle.key_metadata.entries)
                 # Remove plaintext extracted DEX files once encrypted and verified.
                 safe_rmtree(work_dir / "extracted_dex")
 
-                # Stage 5: Generating runtime component
-                record.set_stage(JobStage.GENERATING_RUNTIME, status="processing")
+            if settings.enable_manifest_protection:
+                manifest_bundle = protect_manifest_payload(
+                    input_apk_path=record.input_apk_path,
+                    work_dir=work_dir / "manifest_protected",
+                    server_keys_dir=server_keys_dir,
+                    key_length=settings.key_length,
+                    chunk_size=DEFAULT_CHUNK_SIZE,
+                    log=make_logger(JobStage.ENCRYPTING),
+                )
+                with record.lock:
+                    record.manifest_key_path = manifest_bundle.key_path
+                    record.manifest_record = manifest_bundle.record
+                mrec = manifest_bundle.record
+                all_entries.append(
+                    ProtectionEntryMetadata(
+                        original_filename=mrec.original_filename,
+                        protected_filename=mrec.protected_filename,
+                        original_size=mrec.original_size,
+                        protected_size=mrec.protected_size,
+                        algorithm=mrec.algorithm,
+                        key_id=mrec.key_id,
+                        integrity_hash=mrec.integrity_hash,
+                        encrypted_sha256=mrec.encrypted_sha256,
+                        payload_type="manifest_axml",
+                        order_index=mrec.order_index,
+                        restoration_method="pre_install_rebuild",
+                        chunk_size=mrec.chunk_size,
+                    )
+                )
+            else:
+                record.add_log("INFO", JobStage.ENCRYPTING.value, "AndroidManifest.xml XOR protection disabled.")
+
+            # Determine restoration mode label across all 4 combinations.
+            if settings.enable_dex_protection and settings.enable_manifest_protection:
+                restoration_mode = "runtime_classloader+pre_install_rebuild"
+            elif settings.enable_dex_protection:
+                restoration_mode = "runtime_classloader"
+            elif settings.enable_manifest_protection:
+                restoration_mode = "pre_install_rebuild"
+            else:
+                restoration_mode = "none"
+
+            # Build sanitized metadata summary (NEVER contains raw encryption key bytes).
+            combined_meta = KeyMetadataSummary(
+                algorithm=settings.algorithm,
+                security_classification="OBFUSCATION_ONLY",
+                security_notice=OBFUSCATION_NOTICE,
+                key_length=settings.key_length,
+                key_id=bundle.key_id if bundle else (manifest_bundle.key_id if manifest_bundle else None),
+                key_sha256=bundle.key_sha256 if bundle else None,
+                dex_key_id=bundle.key_id if bundle else None,
+                manifest_key_id=manifest_bundle.key_id if manifest_bundle else None,
+                unique_per_build=settings.unique_key_per_build,
+                dex_protected=settings.enable_dex_protection,
+                manifest_protected=settings.enable_manifest_protection,
+                payload_count=len(all_entries),
+                chunk_size=DEFAULT_CHUNK_SIZE,
+                restoration_mode=restoration_mode,
+                manifest_compatibility_note=MANIFEST_COMPATIBILITY_NOTICE if settings.enable_manifest_protection else None,
+                entries=all_entries,
+                created_at=_iso(_utcnow()),
+            )
+            with record.lock:
+                record.key_metadata = combined_meta
+            self._persist_key_metadata(record, combined_meta)
+
+            protection_meta_path: Path | None = None
+            if settings.enable_dex_protection or settings.enable_manifest_protection:
+                protection_meta_path = work_dir / "protection_meta.json"
+                # Sanitized copy stored inside APK assets/shield/protection_meta.json (zero raw keys).
+                sanitized_export = {
+                    "schemaVersion": 1,
+                    "algorithm": settings.algorithm,
+                    "securityClassification": "OBFUSCATION_ONLY",
+                    "securityNotice": OBFUSCATION_NOTICE,
+                    "dexProtected": settings.enable_dex_protection,
+                    "manifestProtected": settings.enable_manifest_protection,
+                    "restorationMode": restoration_mode,
+                    "entries": [e.model_dump() for e in all_entries],
+                }
+                protection_meta_path.write_text(json.dumps(sanitized_export, indent=2), encoding="utf-8")
+
+            # Stage 5: Generating runtime component (only when DEX protection is enabled)
+            record.set_stage(JobStage.GENERATING_RUNTIME, status="processing")
+            if settings.enable_dex_protection:
                 runtime = prepare_runtime_component(
                     input_apk_path=record.input_apk_path,
                     work_dir=work_dir / "runtime",
                     log=make_logger(JobStage.GENERATING_RUNTIME),
                 )
             else:
-                record.add_log("WARN", JobStage.EXTRACTING.value, "DEX protection disabled; skipping extraction/encryption/runtime.")
-                record.set_stage(JobStage.ENCRYPTING, status="processing")
-                record.set_stage(JobStage.GENERATING_RUNTIME, status="processing")
+                record.add_log(
+                    "INFO",
+                    JobStage.GENERATING_RUNTIME.value,
+                    "Runtime DEX stub not needed (DEX XOR protection disabled).",
+                )
 
             # Stage 6: Rebuilding APK
             record.set_stage(JobStage.REBUILDING, status="processing")
@@ -313,13 +432,23 @@ class JobManager:
                 bundle=bundle,
                 runtime=runtime,
                 enable_dex_protection=settings.enable_dex_protection,
+                manifest_bundle=manifest_bundle,
+                enable_manifest_protection=settings.enable_manifest_protection,
+                protection_meta_path=protection_meta_path,
                 log=make_logger(JobStage.REBUILDING),
             )
 
             # Stage 7: Signing APK
             record.set_stage(JobStage.SIGNING, status="processing")
             stem = Path(record.original_filename).stem
-            suffix = "shielded" if settings.enable_dex_protection else "rebuilt"
+            if settings.enable_dex_protection and settings.enable_manifest_protection:
+                suffix = "shielded-manifest-xor"
+            elif settings.enable_dex_protection:
+                suffix = "shielded"
+            elif settings.enable_manifest_protection:
+                suffix = "manifest-xor"
+            else:
+                suffix = "rebuilt"
             out_name = f"{stem}-{suffix}.apk" if settings.apk_signing else f"{stem}-{suffix}-unsigned.apk"
             final_apk_path = record.job_dir / out_name
             signing_mode_used: str | None = None
@@ -353,6 +482,9 @@ class JobManager:
                     enable_dex_protection=settings.enable_dex_protection,
                     apk_signed=settings.apk_signing,
                     signing_mode_used=signing_mode_used,
+                    enable_manifest_protection=settings.enable_manifest_protection,
+                    manifest_key_path=manifest_bundle.key_path if manifest_bundle else None,
+                    manifest_record=manifest_bundle.record if manifest_bundle else None,
                     log=make_logger(JobStage.VERIFYING),
                 )
                 with record.lock:
@@ -400,10 +532,69 @@ class JobManager:
             record.add_log("ERROR", JobStage.FAILED.value, f"Pipeline failed: {err_msg}")
             self._persist_audit(record, "failed")
         finally:
-            # Remove intermediate working artifacts (including key.bin copy) once final APK is built.
+            # Remove intermediate working artifacts (including DEX key copy) once final APK is built.
             if (work_dir / "protected" / "key.bin").exists():
                 shred_and_remove_file(work_dir / "protected" / "key.bin")
             safe_rmtree(work_dir)
+
+    def restore_job_manifest(
+        self,
+        record: JobRecord,
+        signing_mode: str = "test_keystore",
+        custom_keystore_path: Path | None = None,
+        keystore_alias: str | None = None,
+        keystore_password: str | None = None,
+        key_password: str | None = None,
+    ) -> ManifestRestorationReport:
+        with record.lock:
+            protected_apk = record.output_apk_path
+            manifest_key = record.manifest_key_path
+            manifest_rec = record.manifest_record
+            min_sdk = record.inspection.min_sdk if record.inspection and record.inspection.min_sdk else 21
+            stem = Path(record.original_filename).stem
+
+        if protected_apk is None or not protected_apk.is_file():
+            raise ValueError("Protected APK is not available.")
+        if manifest_key is None or not manifest_key.is_file() or manifest_rec is None:
+            raise ValueError("Manifest XOR protection was not enabled or server-side key has expired.")
+
+        restore_work = record.job_dir / "restore_work"
+        if restore_work.exists():
+            safe_rmtree(restore_work)
+        restore_work.mkdir(parents=True, exist_ok=True)
+        restored_apk = record.job_dir / f"{stem}-manifest-restored.apk"
+
+        def _log(level: str, msg: str) -> None:
+            record.add_log(level, "manifest_restore", msg)
+
+        try:
+            result = restore_manifest_apk(
+                protected_apk_path=protected_apk,
+                manifest_key_path=manifest_key,
+                manifest_record=manifest_rec,
+                output_apk_path=restored_apk,
+                work_dir=restore_work,
+                min_sdk=min_sdk,
+                signing_mode=signing_mode,
+                custom_keystore_path=custom_keystore_path,
+                keystore_alias=keystore_alias,
+                keystore_password=keystore_password,
+                key_password=key_password,
+                log=_log,
+            )
+            report = ManifestRestorationReport(
+                **result,
+                download_url=f"/api/jobs/{record.job_id}/download-restored",
+            )
+            with record.lock:
+                record.manifest_restoration = report
+                record.restored_apk_path = restored_apk
+                record.updated_at = _utcnow()
+                record.version += 1
+            self._persist_audit(record, "manifest_restored")
+            return report
+        finally:
+            safe_rmtree(restore_work)
 
     def _persist_key_metadata(self, record: JobRecord, meta: KeyMetadataSummary) -> None:
         meta_file = record.job_dir / "key_metadata.json"
@@ -433,6 +624,8 @@ class JobManager:
             if record is None or record.owner_hash != owner_hash:
                 return False
             self._jobs.pop(job_id, None)
+        if record.manifest_key_path is not None:
+            shred_and_remove_file(record.manifest_key_path)
         safe_rmtree(record.job_dir)
         return True
 
@@ -445,6 +638,8 @@ class JobManager:
                     expired_ids.append(jid)
             removed = [self._jobs.pop(jid) for jid in expired_ids]
         for rec in removed:
+            if rec.manifest_key_path is not None:
+                shred_and_remove_file(rec.manifest_key_path)
             safe_rmtree(rec.job_dir)
         return len(removed)
 
