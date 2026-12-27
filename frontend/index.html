@@ -187,6 +187,15 @@
             </div>
           </div>
 
+          <!-- Assets Analysis Preview (populated automatically on upload) -->
+          <div class="sub-section hidden" id="assets-preview-section">
+            <div class="sub-header">
+              <h3>Assets Scan Preview</h3>
+              <span class="mono-meta" id="assets-preview-meta">0 files</span>
+            </div>
+            <div class="arsc-summary-strip mono" id="assets-summary-strip"></div>
+          </div>
+
           <!-- Compatibility Warnings -->
           <div class="sub-section" id="warnings-section">
             <div class="sub-header">
@@ -301,6 +310,74 @@
                     <span class="toggle-desc">Enables modes A + B + C together with full reference validation and reversible server-side mapping.</span>
                   </div>
                 </label>
+              </div>
+            </div>
+
+            <!-- ASSETS CONTENT PROTECTION Card -->
+            <div class="xor-section-card" id="assets-section-card">
+              <div class="xor-section-header">
+                <h3>ASSETS CONTENT PROTECTION</h3>
+                <span class="pill pill-not_performed" id="assets-protection-badge">Disabled</span>
+              </div>
+
+              <label class="xor-option-row" for="opt-enable-assets">
+                <input type="checkbox" id="opt-enable-assets" class="xor-check" />
+                <div class="toggle-copy">
+                  <span class="toggle-title">Enable Assets Content Hide &amp; Encryption</span>
+                  <span class="toggle-desc">
+                    Encrypt APK <code>assets/</code> files, relocate into unreadable nested directories, randomize filenames, and generate <code>ProtectedAssetManager</code> mapping metadata.
+                  </span>
+                </div>
+              </label>
+
+              <div class="arsc-modes hidden" id="assets-modes-box">
+                <div class="select-row" style="padding: 4px 6px;">
+                  <div class="toggle-copy">
+                    <span class="toggle-title">Asset encryption algorithm</span>
+                    <span class="toggle-desc">AES-256-GCM provides authenticated confidentiality &amp; integrity; XOR is obfuscation only.</span>
+                  </div>
+                  <select id="opt-assets-algo" class="input-select mono">
+                    <option value="aes-256-gcm-chunked-v1" selected>AES-256-GCM (Recommended)</option>
+                    <option value="xor-repeating-v1">Repeating-Key XOR (Obfuscation)</option>
+                  </select>
+                </div>
+
+                <label class="xor-option-row arsc-sub-row" for="opt-assets-dirs">
+                  <input type="checkbox" id="opt-assets-dirs" class="xor-check" checked />
+                  <div class="toggle-copy"><span class="toggle-title">Generate unreadable directory structure</span></div>
+                </label>
+                <label class="xor-option-row arsc-sub-row" for="opt-assets-names">
+                  <input type="checkbox" id="opt-assets-names" class="xor-check" checked />
+                  <div class="toggle-copy"><span class="toggle-title">Randomize asset filenames</span></div>
+                </label>
+                <label class="xor-option-row arsc-sub-row" for="opt-assets-encrypt">
+                  <input type="checkbox" id="opt-assets-encrypt" class="xor-check" checked />
+                  <div class="toggle-copy"><span class="toggle-title">Encrypt asset contents</span></div>
+                </label>
+                <label class="xor-option-row arsc-sub-row" for="opt-assets-runtime">
+                  <input type="checkbox" id="opt-assets-runtime" class="xor-check" checked />
+                  <div class="toggle-copy"><span class="toggle-title">Runtime decryption (<code>ProtectedAssetManager</code>)</span></div>
+                </label>
+                <label class="xor-option-row arsc-sub-row" for="opt-assets-cache">
+                  <input type="checkbox" id="opt-assets-cache" class="xor-check" checked />
+                  <div class="toggle-copy"><span class="toggle-title">Secure temporary cache (app-private dir)</span></div>
+                </label>
+                <label class="xor-option-row arsc-sub-row" for="opt-assets-verify">
+                  <input type="checkbox" id="opt-assets-verify" class="xor-check" checked />
+                  <div class="toggle-copy"><span class="toggle-title">Verify asset integrity</span></div>
+                </label>
+                <label class="xor-option-row arsc-sub-row" for="opt-assets-unicode">
+                  <input type="checkbox" id="opt-assets-unicode" class="xor-check" />
+                  <div class="toggle-copy"><span class="toggle-title">Unicode folder names (NP-Manager style <code>ۦۖ۫</code>)</span></div>
+                </label>
+                <label class="xor-option-row arsc-sub-row" for="opt-assets-ascii">
+                  <input type="checkbox" id="opt-assets-ascii" class="xor-check" checked />
+                  <div class="toggle-copy"><span class="toggle-title">ASCII compatibility mode (safe across ZIP/APK tools)</span></div>
+                </label>
+
+                <p class="xor-compat-note">
+                  Assets referenced by native JNI (<code>AAssetManager_*</code>), dynamic paths, or unmigrated DEX bytecode calls are safely preserved at their original paths and reported in the migration guide instead of breaking the app.
+                </p>
               </div>
             </div>
 
@@ -530,6 +607,34 @@
                     </tr>
                   </thead>
                   <tbody id="arsc-diff-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="key-meta-box hidden" id="assets-report-box">
+            <div class="sub-header">
+              <h3>Assets Protection Report</h3>
+              <span class="pill pill-pass" id="assets-report-badge">VERIFIED</span>
+            </div>
+            <dl class="kv-list mono" id="assets-report-list"></dl>
+
+            <div class="sub-section hidden" id="assets-map-wrap">
+              <div class="sub-header">
+                <h3>Protected Path Mapping (Sample)</h3>
+                <span class="mono-meta" id="assets-map-count">0</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Original</th>
+                      <th>Protected</th>
+                      <th>Type</th>
+                      <th>Original Removed</th>
+                    </tr>
+                  </thead>
+                  <tbody id="assets-map-body"></tbody>
                 </table>
               </div>
             </div>

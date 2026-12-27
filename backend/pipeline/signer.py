@@ -29,7 +29,8 @@ def generate_test_keystore(
     work_dir.mkdir(parents=True, exist_ok=True)
     ks_path = work_dir / "test_signing.p12"
     alias = "apkshield_test"
-    password = secrets.token_urlsafe(18)
+    # Hex-only password avoids CLI option parsing issues when a random token starts with '-'.
+    password = secrets.token_hex(18)
 
     cmd = [
         toolchain.keytool,

@@ -57,6 +57,9 @@ public class ShieldApplication extends Application {
                 java.util.Arrays.fill(key, (byte) 0);
             }
 
+            // Initialize ProtectedAssetManager if encrypted assets metadata is bundled.
+            ProtectedAssetManager.initializeIfPresent(base);
+
             if (config.originalApplication != null) {
                 delegateApp = createOriginalApplication(base, config.originalApplication);
             }

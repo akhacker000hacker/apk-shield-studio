@@ -30,6 +30,7 @@ from .models import (
     VerificationReport,
 )
 from .pipeline.arsc_protector import preview_apk_arsc, protect_arsc
+from .pipeline.assets_protector import preview_apk_assets, protect_apk_assets
 from .pipeline.inspector import inspect_apk
 from .pipeline.manifest_protector import (
     MANIFEST_COMPATIBILITY_NOTICE,
@@ -79,6 +80,10 @@ class JobRecord:
     arsc_report: dict[str, Any] | None = None
     arsc_string_key_path: Path | None = None
     arsc_mapping_path: Path | None = None
+    assets_preview: dict[str, Any] | None = None
+    assets_report: dict[str, Any] | None = None
+    assets_key_path: Path | None = None
+    assets_mapping_path: Path | None = None
     logs: list[LogEntry] = field(default_factory=list)
     version: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -137,6 +142,8 @@ class JobRecord:
                 manifest_restoration=self.manifest_restoration,
                 arsc_preview=self.arsc_preview,
                 arsc_report=self.arsc_report,
+                assets_preview=self.assets_preview,
+                assets_report=self.assets_report,
                 download_ready=download_ready,
                 download_url=f"/api/jobs/{self.job_id}/download" if download_ready else None,
                 manifest_restore_ready=manifest_restore_ready,
@@ -206,9 +213,16 @@ class JobManager:
                 arsc_preview = preview_apk_arsc(record.input_apk_path)
             except Exception as exc:
                 record.add_log("WARN", JobStage.INSPECTING.value, f"ARSC preview analysis skipped: {exc}")
+        assets_preview: dict[str, Any] | None = None
+        if report.asset_count > 0:
+            try:
+                assets_preview = preview_apk_assets(record.input_apk_path)
+            except Exception as exc:
+                record.add_log("WARN", JobStage.INSPECTING.value, f"Assets preview analysis skipped: {exc}")
         with record.lock:
             record.inspection = report
             record.arsc_preview = arsc_preview
+            record.assets_preview = assets_preview
             record.updated_at = _utcnow()
         record.add_log(
             "INFO",
@@ -216,6 +230,7 @@ class JobManager:
             (
                 f"Inspection complete: package={report.package_name or 'unknown'}, "
                 f"DEX files={report.total_dex_files}, native libs={report.native_library_count}, "
+                f"assets={assets_preview.get('total_assets', 0) if assets_preview else 0}, "
                 f"resource types={arsc_preview.get('total_resource_types', 0) if arsc_preview else 0}, "
                 f"warnings={len(report.warnings)}."
             ),
@@ -245,18 +260,27 @@ class JobManager:
             record.restored_apk_path = None
             record.manifest_record = None
             record.arsc_report = None
+            record.assets_report = None
             record.status = "queued"
             record.stage = JobStage.EXTRACTING
             record.updated_at = _utcnow()
             record.version += 1
 
         # Remove any stale server-side keys/mappings from a prior build on this job.
-        for stale in (record.manifest_key_path, record.arsc_string_key_path, record.arsc_mapping_path):
+        for stale in (
+            record.manifest_key_path,
+            record.arsc_string_key_path,
+            record.arsc_mapping_path,
+            record.assets_key_path,
+            record.assets_mapping_path,
+        ):
             if stale is not None:
                 shred_and_remove_file(stale)
         record.manifest_key_path = None
         record.arsc_string_key_path = None
         record.arsc_mapping_path = None
+        record.assets_key_path = None
+        record.assets_mapping_path = None
 
         # Extract ephemeral credentials into closure, then wipe from model copy.
         ks_alias = settings.keystore_alias
@@ -417,6 +441,29 @@ class JobManager:
                         )
                     )
 
+            assets_bundle = None
+            if settings.enable_assets_protection:
+                assets_bundle = protect_apk_assets(
+                    input_apk_path=record.input_apk_path,
+                    work_dir=work_dir / "assets_protected",
+                    server_keys_dir=server_keys_dir,
+                    algorithm=settings.assets_algorithm,
+                    key_length=settings.key_length,
+                    unreadable_dirs=settings.assets_unreadable_dirs,
+                    randomize_names=settings.assets_randomize_names,
+                    encrypt_contents=settings.assets_encrypt_contents,
+                    runtime_decryption=settings.assets_runtime_decryption,
+                    secure_temp_cache=settings.assets_secure_temp_cache,
+                    verify_integrity=settings.assets_verify_integrity,
+                    unicode_dirs=settings.assets_unicode_dirs,
+                    ascii_compat_mode=settings.assets_ascii_compat_mode,
+                    log=make_logger(JobStage.ENCRYPTING),
+                )
+                with record.lock:
+                    record.assets_key_path = assets_bundle.server_key_path
+                    record.assets_mapping_path = assets_bundle.server_mapping_path
+                    record.assets_report = dict(assets_bundle.report_dict)
+
             # Determine restoration mode label across all combinations.
             mode_parts: list[str] = []
             if settings.enable_dex_protection:
@@ -425,6 +472,8 @@ class JobManager:
                 mode_parts.append("pre_install_rebuild")
             if settings.enable_arsc_protection:
                 mode_parts.append("arsc_table_obfuscation")
+            if settings.enable_assets_protection:
+                mode_parts.append("protected_asset_manager" if settings.assets_runtime_decryption else "assets_vault")
             restoration_mode = "+".join(mode_parts) if mode_parts else "none"
 
             # Build sanitized metadata summary (NEVER contains raw encryption key bytes).
@@ -463,6 +512,7 @@ class JobManager:
                     "dexProtected": settings.enable_dex_protection,
                     "manifestProtected": settings.enable_manifest_protection,
                     "arscProtected": settings.enable_arsc_protection,
+                    "assetsProtected": settings.enable_assets_protection,
                     "restorationMode": restoration_mode,
                     "entries": [e.model_dump() for e in all_entries],
                 }
@@ -499,6 +549,8 @@ class JobManager:
                 protection_meta_path=protection_meta_path,
                 arsc_bundle=arsc_bundle,
                 enable_arsc_protection=settings.enable_arsc_protection,
+                assets_bundle=assets_bundle,
+                enable_assets_protection=settings.enable_assets_protection,
                 log=make_logger(JobStage.REBUILDING),
             )
             if arsc_bundle is not None:
@@ -514,6 +566,8 @@ class JobManager:
                 suffix_parts.append("manifest-xor")
             if settings.enable_arsc_protection:
                 suffix_parts.append("arsc-obf")
+            if settings.enable_assets_protection:
+                suffix_parts.append("assets-enc")
             suffix = "-".join(suffix_parts) if suffix_parts else "rebuilt"
             out_name = f"{stem}-{suffix}.apk" if settings.apk_signing else f"{stem}-{suffix}-unsigned.apk"
             final_apk_path = record.job_dir / out_name
@@ -554,10 +608,13 @@ class JobManager:
                     enable_arsc_protection=settings.enable_arsc_protection,
                     arsc_string_key_path=arsc_bundle.string_key_path if arsc_bundle else None,
                     arsc_string_record=arsc_bundle.string_record if arsc_bundle else None,
+                    enable_assets_protection=settings.enable_assets_protection,
+                    assets_server_key_path=assets_bundle.server_key_path if assets_bundle else None,
+                    assets_algorithm=settings.assets_algorithm,
                     log=make_logger(JobStage.VERIFYING),
                 )
+                checks_map = {c.name: c.status for c in verification.checks}
                 if arsc_bundle is not None:
-                    checks_map = {c.name: c.status for c in verification.checks}
                     arsc_bundle.report_dict["reference_validation_status"] = checks_map.get(
                         "RESOURCES.ARSC integrity & references", "not_performed"
                     )
@@ -568,11 +625,20 @@ class JobManager:
                         "APK signature verification", "not_performed"
                     )
                     arsc_bundle.report_dict["installation_test_status"] = "not_performed"
+                if assets_bundle is not None:
+                    assets_bundle.report_dict["verification_status"] = checks_map.get(
+                        "Protected assets integrity & restoration", "not_performed"
+                    )
+                    assets_bundle.report_dict["apk_signature_status"] = checks_map.get(
+                        "APK signature verification", "not_performed"
+                    )
                 with record.lock:
                     record.verification = verification
                     record.output_apk_path = final_apk_path if verification.verified else None
                     if arsc_bundle is not None:
                         record.arsc_report = dict(arsc_bundle.report_dict)
+                    if assets_bundle is not None:
+                        record.assets_report = dict(assets_bundle.report_dict)
                 if not verification.verified:
                     raise RuntimeError("Output APK failed verification checks. Download withheld.")
             else:
@@ -711,7 +777,13 @@ class JobManager:
             if record is None or record.owner_hash != owner_hash:
                 return False
             self._jobs.pop(job_id, None)
-        for p in (record.manifest_key_path, record.arsc_string_key_path, record.arsc_mapping_path):
+        for p in (
+            record.manifest_key_path,
+            record.arsc_string_key_path,
+            record.arsc_mapping_path,
+            record.assets_key_path,
+            record.assets_mapping_path,
+        ):
             if p is not None:
                 shred_and_remove_file(p)
         safe_rmtree(record.job_dir)
@@ -726,7 +798,13 @@ class JobManager:
                     expired_ids.append(jid)
             removed = [self._jobs.pop(jid) for jid in expired_ids]
         for rec in removed:
-            for p in (rec.manifest_key_path, rec.arsc_string_key_path, rec.arsc_mapping_path):
+            for p in (
+                rec.manifest_key_path,
+                rec.arsc_string_key_path,
+                rec.arsc_mapping_path,
+                rec.assets_key_path,
+                rec.assets_mapping_path,
+            ):
                 if p is not None:
                     shred_and_remove_file(p)
             safe_rmtree(rec.job_dir)

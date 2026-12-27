@@ -30,6 +30,9 @@ SHIELD_MANIFEST_PAYLOAD_ASSET = "assets/shield/manifest_payload/AndroidManifest.
 SHIELD_PROTECTION_META_ASSET = "assets/shield/protection_meta.json"
 SHIELD_ARSC_STRINGS_ASSET = "assets/shield/arsc_strings.xor"
 SHIELD_ARSC_META_ASSET = "assets/shield/arsc_meta.json"
+SHIELD_ASSETS_MAP_ASSET = "assets/shield/assets_map.json"
+SHIELD_ASSETS_KEY_ASSET = "assets/shield/assets_key.bin"
+SHIELD_ASSETS_META_ASSET = "assets/shield/assets_meta.json"
 SHIELD_KEY_ASSET = "assets/shield/key.bin"
 KEY_ASSET_RELATIVE = "shield/key.bin"
 

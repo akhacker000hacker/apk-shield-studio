@@ -9,12 +9,16 @@ from typing import Callable
 from ..config import (
     SHIELD_ARSC_META_ASSET,
     SHIELD_ARSC_STRINGS_ASSET,
+    SHIELD_ASSETS_KEY_ASSET,
+    SHIELD_ASSETS_MAP_ASSET,
+    SHIELD_ASSETS_META_ASSET,
     SHIELD_KEY_ASSET,
     SHIELD_MANIFEST_ASSET,
     SHIELD_PROTECTION_META_ASSET,
     discover_toolchain,
 )
 from .arsc_protector import ArscProtectionBundle
+from .assets_protector import AssetsProtectionBundle
 from .inspector import DEX_NAME_RE
 from .manifest_protector import ManifestProtectionBundle
 from .protector import ProtectionBundle
@@ -47,17 +51,21 @@ def rebuild_apk(
     protection_meta_path: Path | None = None,
     arsc_bundle: ArscProtectionBundle | None = None,
     enable_arsc_protection: bool = False,
+    assets_bundle: AssetsProtectionBundle | None = None,
+    enable_assets_protection: bool = False,
     log: Callable[[str, str], None] | None = None,
 ) -> Path:
     """
     Rebuilds APK preserving resources, assets, and native libraries, then runs zipalign.
-    Supports all independent combinations of DEX XOR, Manifest XOR, and RESOURCES.ARSC protection.
+    Supports all independent combinations of DEX XOR, Manifest XOR, RESOURCES.ARSC, and Assets protection.
     """
     copied_entries = 0
     skipped_dex = 0
     skipped_sigs = 0
     renamed_res = 0
+    replaced_assets = 0
     path_map = arsc_bundle.path_mapping if (enable_arsc_protection and arsc_bundle is not None) else {}
+    removed_assets = assets_bundle.removed_original_paths if (enable_assets_protection and assets_bundle is not None) else set()
 
     with zipfile.ZipFile(input_apk_path, "r") as zin, zipfile.ZipFile(
         unsigned_apk_path, "w"
@@ -75,7 +83,10 @@ def rebuild_apk(
                 continue
             if enable_arsc_protection and arsc_bundle is not None and name == "resources.arsc":
                 continue
-            if (enable_dex_protection or enable_manifest_protection or enable_arsc_protection) and name.startswith("assets/shield/"):
+            if enable_assets_protection and name in removed_assets:
+                replaced_assets += 1
+                continue
+            if (enable_dex_protection or enable_manifest_protection or enable_arsc_protection or enable_assets_protection) and name.startswith("assets/shield/"):
                 continue
 
             target_name = path_map.get(name, name)
@@ -90,6 +101,29 @@ def rebuild_apk(
             with zin.open(info, "r") as src, zout.open(new_info, "w") as dst:
                 shutil.copyfileobj(src, dst, length=65536)
             copied_entries += 1
+
+        if enable_assets_protection and assets_bundle is not None:
+            for item in assets_bundle.items:
+                ai = zipfile.ZipInfo(filename=item.protected_zip_path, date_time=(2024, 1, 1, 0, 0, 0))
+                ai.compress_type = item.compress_type
+                with item.encrypted_local_path.open("rb") as src, zout.open(ai, "w") as dst:
+                    shutil.copyfileobj(src, dst, length=65536)
+
+            am_info = zipfile.ZipInfo(SHIELD_ASSETS_MAP_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
+            am_info.compress_type = zipfile.ZIP_DEFLATED
+            with assets_bundle.assets_map_path.open("rb") as src, zout.open(am_info, "w") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
+
+            if assets_bundle.assets_key_path and assets_bundle.assets_key_path.is_file():
+                ak_info = zipfile.ZipInfo(SHIELD_ASSETS_KEY_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
+                ak_info.compress_type = zipfile.ZIP_STORED
+                with assets_bundle.assets_key_path.open("rb") as src, zout.open(ak_info, "w") as dst:
+                    shutil.copyfileobj(src, dst, length=65536)
+
+            ast_meta = zipfile.ZipInfo(SHIELD_ASSETS_META_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
+            ast_meta.compress_type = zipfile.ZIP_DEFLATED
+            with assets_bundle.sanitized_meta_path.open("rb") as src, zout.open(ast_meta, "w") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
 
         if enable_arsc_protection and arsc_bundle is not None:
             # resources.arsc MUST be stored uncompressed (ZIP_STORED) and 4-byte aligned (Android 11+).
@@ -164,6 +198,8 @@ def rebuild_apk(
             parts.append("attached encrypted manifest payload (root manifest stays valid)")
         if enable_arsc_protection:
             parts.append(f"rebuilt resources.arsc (renamed {renamed_res} resource file path(s))")
+        if enable_assets_protection and assets_bundle is not None:
+            parts.append(f"protected {len(assets_bundle.items)} asset(s) ({replaced_assets} original path(s) removed)")
         log("INFO", f"Rebuilt unsigned APK: {', '.join(parts)}.")
 
     # Validate rebuilt ZIP structure immediately.

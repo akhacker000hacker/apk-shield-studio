@@ -94,6 +94,16 @@ class ProtectionSettings(BaseModel):
     arsc_string_obfuscation: bool = False
     arsc_metadata_obfuscation: bool = False
     arsc_full_safe: bool = False
+    enable_assets_protection: bool = False
+    assets_unreadable_dirs: bool = True
+    assets_randomize_names: bool = True
+    assets_encrypt_contents: bool = True
+    assets_runtime_decryption: bool = True
+    assets_secure_temp_cache: bool = True
+    assets_verify_integrity: bool = True
+    assets_unicode_dirs: bool = False
+    assets_ascii_compat_mode: bool = True
+    assets_algorithm: Literal["aes-256-gcm-chunked-v1", "xor-repeating-v1"] = "aes-256-gcm-chunked-v1"
     algorithm: Literal["xor-repeating-v1"] = "xor-repeating-v1"
     key_length: int = Field(default=32, ge=8, le=256)
     unique_key_per_build: bool = True
@@ -201,6 +211,8 @@ class JobResponse(BaseModel):
     manifest_restoration: ManifestRestorationReport | None = None
     arsc_preview: dict[str, Any] | None = None
     arsc_report: dict[str, Any] | None = None
+    assets_preview: dict[str, Any] | None = None
+    assets_report: dict[str, Any] | None = None
     download_ready: bool = False
     download_url: str | None = None
     manifest_restore_ready: bool = False

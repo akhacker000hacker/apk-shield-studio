@@ -12,6 +12,8 @@ from ..config import (
     RUNTIME_APPLICATION_CLASS,
     SHIELD_ARSC_META_ASSET,
     SHIELD_ARSC_STRINGS_ASSET,
+    SHIELD_ASSETS_MAP_ASSET,
+    SHIELD_ASSETS_META_ASSET,
     SHIELD_KEY_ASSET,
     SHIELD_MANIFEST_ASSET,
     SHIELD_MANIFEST_PAYLOAD_ASSET,
@@ -19,11 +21,25 @@ from ..config import (
     discover_toolchain,
 )
 from ..crypto import PayloadRecord, RepeatingXorCipher, XorEncryptionEngine
+from ..crypto.asset_cipher import AssetEncryptionEngine
 from ..models import ApkInspectionReport, VerificationCheck, VerificationReport
 from ..security import sha256_file
 from .arsc import parse_arsc
 from .axml import parse_axml
 from .inspector import _run_aapt2_badging
+
+
+def _sha256_zip_entry(zf: zipfile.ZipFile, entry_name: str) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with zf.open(entry_name, "r") as src:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def verify_output_apk(
@@ -38,6 +54,9 @@ def verify_output_apk(
     enable_arsc_protection: bool = False,
     arsc_string_key_path: Path | None = None,
     arsc_string_record: PayloadRecord | None = None,
+    enable_assets_protection: bool = False,
+    assets_server_key_path: Path | None = None,
+    assets_algorithm: str = "aes-256-gcm-chunked-v1",
     log: Callable[[str, str], None] | None = None,
 ) -> VerificationReport:
     """
@@ -506,6 +525,75 @@ def verify_output_apk(
                     name="aapt2 resource table validation",
                     status="not_performed",
                     detail="aapt2 tool not available.",
+                )
+            )
+
+    # 7d. Protected assets content, path existence, round-trip decrypt & zero-key-leak check
+    if enable_assets_protection:
+        try:
+            with zipfile.ZipFile(output_apk_path, "r") as zf:
+                if SHIELD_ASSETS_MAP_ASSET not in zf.namelist():
+                    raise ValueError(f"Missing protected asset map: {SHIELD_ASSETS_MAP_ASSET}")
+                if SHIELD_ASSETS_META_ASSET not in zf.namelist():
+                    raise ValueError(f"Missing sanitized assets report: {SHIELD_ASSETS_META_ASSET}")
+                map_txt = zf.read(SHIELD_ASSETS_MAP_ASSET).decode("utf-8")
+                meta_txt = zf.read(SHIELD_ASSETS_META_ASSET).decode("utf-8")
+                amap = json.loads(map_txt)
+                entries = amap.get("entries", [])
+                if not entries:
+                    raise ValueError("assets_map.json declares zero entries.")
+
+                is_enc = bool(amap.get("encrypted", False))
+                algo = str(amap.get("algorithm", assets_algorithm))
+                key_bytes = b""
+                if is_enc:
+                    if assets_server_key_path is None or not assets_server_key_path.is_file():
+                        raise ValueError("Server-side asset encryption key unavailable for verification.")
+                    key_bytes = assets_server_key_path.read_bytes()
+                    if key_bytes.hex() in map_txt.lower() or key_bytes.hex() in meta_txt.lower():
+                        raise ValueError("Security check failed: raw asset key leaked into metadata JSON.")
+
+                engine = AssetEncryptionEngine(
+                    algorithm=algo if is_enc else "aes-256-gcm-chunked-v1",  # type: ignore[arg-type]
+                    default_chunk_size=int(amap.get("chunkSize", DEFAULT_CHUNK_SIZE)),
+                )
+                for e in entries:
+                    prot_zip = f"assets/{e['protectedPath']}"
+                    if prot_zip not in names:
+                        raise ValueError(f"Protected asset missing at generated path: {prot_zip}")
+                    if is_enc:
+                        with zf.open(prot_zip, "r") as enc_s:
+                            ok, reason = engine.verify_encrypted_stream(
+                                enc_s,
+                                key_bytes,
+                                str(e["keyId"]),
+                                expected_plain_size=int(e["originalSize"]),
+                                expected_plain_sha256=str(e["integrityHash"]),
+                                expected_enc_sha256=str(e["encryptedSha256"]),
+                                chunk_size=int(amap.get("chunkSize", DEFAULT_CHUNK_SIZE)),
+                            )
+                        if not ok:
+                            raise ValueError(f"Asset decrypt verification failed ({e['originalPath']}): {reason}")
+                    else:
+                        h = _sha256_zip_entry(zf, prot_zip)
+                        if h != e["integrityHash"]:
+                            raise ValueError(f"Relocated asset hash mismatch: {e['originalPath']}")
+            checks.append(
+                VerificationCheck(
+                    name="Protected assets integrity & restoration",
+                    status="pass",
+                    detail=(
+                        f"All {len(entries)} asset(s) exist at generated paths and passed "
+                        f"{algo if is_enc else 'hash'} verification with zero key leakage in metadata."
+                    ),
+                )
+            )
+        except Exception as exc:
+            checks.append(
+                VerificationCheck(
+                    name="Protected assets integrity & restoration",
+                    status="fail",
+                    detail=str(exc),
                 )
             )
 

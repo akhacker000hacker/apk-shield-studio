@@ -387,6 +387,28 @@ async def get_arsc_report(job_id: str, request: Request):
     return record.arsc_report
 
 
+@app.get("/api/jobs/{job_id}/assets-preview")
+async def get_assets_preview(job_id: str, request: Request):
+    owner_hash = _require_owner_hash(request)
+    record = job_manager.get_job(job_id, owner_hash)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if record.assets_preview is None:
+        raise HTTPException(status_code=404, detail="Assets preview is not available for this job.")
+    return record.assets_preview
+
+
+@app.get("/api/jobs/{job_id}/assets-report")
+async def get_assets_report(job_id: str, request: Request):
+    owner_hash = _require_owner_hash(request)
+    record = job_manager.get_job(job_id, owner_hash)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if record.assets_report is None:
+        raise HTTPException(status_code=404, detail="Assets protection report is not available for this job.")
+    return record.assets_report
+
+
 @app.delete("/api/jobs/{job_id}")
 async def delete_job(job_id: str, request: Request):
     owner_hash = _require_owner_hash(request)

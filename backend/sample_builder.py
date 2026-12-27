@@ -204,7 +204,7 @@ public final class FeatureModule{idx} {{
 
         # Sign sample APK with ephemeral key.
         ks = root / "sample.p12"
-        pw = secrets.token_urlsafe(12)
+        pw = secrets.token_hex(12)
         _run([
             tc.keytool, "-genkeypair",
             "-keystore", str(ks), "-storetype", "PKCS12",
