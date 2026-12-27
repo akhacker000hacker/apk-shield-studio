@@ -89,6 +89,11 @@ class ApkInspectionReport(BaseModel):
 class ProtectionSettings(BaseModel):
     enable_dex_protection: bool = True
     enable_manifest_protection: bool = False
+    enable_arsc_protection: bool = False
+    arsc_name_obfuscation: bool = True
+    arsc_string_obfuscation: bool = False
+    arsc_metadata_obfuscation: bool = False
+    arsc_full_safe: bool = False
     algorithm: Literal["xor-repeating-v1"] = "xor-repeating-v1"
     key_length: int = Field(default=32, ge=8, le=256)
     unique_key_per_build: bool = True
@@ -194,6 +199,8 @@ class JobResponse(BaseModel):
     key_metadata: KeyMetadataSummary | None = None
     verification: VerificationReport | None = None
     manifest_restoration: ManifestRestorationReport | None = None
+    arsc_preview: dict[str, Any] | None = None
+    arsc_report: dict[str, Any] | None = None
     download_ready: bool = False
     download_url: str | None = None
     manifest_restore_ready: bool = False

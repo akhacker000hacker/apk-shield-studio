@@ -7,11 +7,14 @@ from pathlib import Path
 from typing import Callable
 
 from ..config import (
+    SHIELD_ARSC_META_ASSET,
+    SHIELD_ARSC_STRINGS_ASSET,
     SHIELD_KEY_ASSET,
     SHIELD_MANIFEST_ASSET,
     SHIELD_PROTECTION_META_ASSET,
     discover_toolchain,
 )
+from .arsc_protector import ArscProtectionBundle
 from .inspector import DEX_NAME_RE
 from .manifest_protector import ManifestProtectionBundle
 from .protector import ProtectionBundle
@@ -42,19 +45,19 @@ def rebuild_apk(
     manifest_bundle: ManifestProtectionBundle | None = None,
     enable_manifest_protection: bool = False,
     protection_meta_path: Path | None = None,
+    arsc_bundle: ArscProtectionBundle | None = None,
+    enable_arsc_protection: bool = False,
     log: Callable[[str, str], None] | None = None,
 ) -> Path:
     """
     Rebuilds APK preserving resources, assets, and native libraries, then runs zipalign.
-    Supports all 4 independent combinations:
-      - DEX OFF / Manifest OFF: Normal rebuilt APK
-      - DEX ON  / Manifest OFF: Runtime stub + encrypted DEX payloads + patched valid manifest
-      - DEX OFF / Manifest ON : Original DEX + original valid manifest + encrypted manifest payload
-      - DEX ON  / Manifest ON : Both DEX runtime protection + encrypted original manifest payload
+    Supports all independent combinations of DEX XOR, Manifest XOR, and RESOURCES.ARSC protection.
     """
     copied_entries = 0
     skipped_dex = 0
     skipped_sigs = 0
+    renamed_res = 0
+    path_map = arsc_bundle.path_mapping if (enable_arsc_protection and arsc_bundle is not None) else {}
 
     with zipfile.ZipFile(input_apk_path, "r") as zin, zipfile.ZipFile(
         unsigned_apk_path, "w"
@@ -70,10 +73,16 @@ def rebuild_apk(
                 continue
             if enable_dex_protection and name == "AndroidManifest.xml":
                 continue
-            if (enable_dex_protection or enable_manifest_protection) and name.startswith("assets/shield/"):
+            if enable_arsc_protection and arsc_bundle is not None and name == "resources.arsc":
+                continue
+            if (enable_dex_protection or enable_manifest_protection or enable_arsc_protection) and name.startswith("assets/shield/"):
                 continue
 
-            new_info = zipfile.ZipInfo(filename=name, date_time=(2024, 1, 1, 0, 0, 0))
+            target_name = path_map.get(name, name)
+            if target_name != name:
+                renamed_res += 1
+
+            new_info = zipfile.ZipInfo(filename=target_name, date_time=(2024, 1, 1, 0, 0, 0))
             new_info.compress_type = _preferred_compress_type(info)
             new_info.external_attr = info.external_attr
             new_info.create_system = info.create_system
@@ -81,6 +90,24 @@ def rebuild_apk(
             with zin.open(info, "r") as src, zout.open(new_info, "w") as dst:
                 shutil.copyfileobj(src, dst, length=65536)
             copied_entries += 1
+
+        if enable_arsc_protection and arsc_bundle is not None:
+            # resources.arsc MUST be stored uncompressed (ZIP_STORED) and 4-byte aligned (Android 11+).
+            arsc_info = zipfile.ZipInfo("resources.arsc", date_time=(2024, 1, 1, 0, 0, 0))
+            arsc_info.compress_type = zipfile.ZIP_STORED
+            with arsc_bundle.rebuilt_arsc_path.open("rb") as src, zout.open(arsc_info, "w") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
+
+            if arsc_bundle.string_payload_path and arsc_bundle.string_payload_path.is_file():
+                sp_info = zipfile.ZipInfo(SHIELD_ARSC_STRINGS_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
+                sp_info.compress_type = zipfile.ZIP_STORED
+                with arsc_bundle.string_payload_path.open("rb") as src, zout.open(sp_info, "w") as dst:
+                    shutil.copyfileobj(src, dst, length=65536)
+
+            am_info = zipfile.ZipInfo(SHIELD_ARSC_META_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
+            am_info.compress_type = zipfile.ZIP_DEFLATED
+            with arsc_bundle.sanitized_meta_path.open("rb") as src, zout.open(am_info, "w") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
 
         if enable_dex_protection and bundle is not None and runtime is not None:
             # Write patched binary AndroidManifest.xml (still valid & installable for Package Manager).
@@ -135,6 +162,8 @@ def rebuild_apk(
             parts.append(f"replaced {skipped_dex} original DEX file(s)")
         if enable_manifest_protection:
             parts.append("attached encrypted manifest payload (root manifest stays valid)")
+        if enable_arsc_protection:
+            parts.append(f"rebuilt resources.arsc (renamed {renamed_res} resource file path(s))")
         log("INFO", f"Rebuilt unsigned APK: {', '.join(parts)}.")
 
     # Validate rebuilt ZIP structure immediately.

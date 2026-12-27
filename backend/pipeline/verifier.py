@@ -10,6 +10,8 @@ from typing import Callable
 from ..config import (
     DEFAULT_CHUNK_SIZE,
     RUNTIME_APPLICATION_CLASS,
+    SHIELD_ARSC_META_ASSET,
+    SHIELD_ARSC_STRINGS_ASSET,
     SHIELD_KEY_ASSET,
     SHIELD_MANIFEST_ASSET,
     SHIELD_MANIFEST_PAYLOAD_ASSET,
@@ -19,6 +21,7 @@ from ..config import (
 from ..crypto import PayloadRecord, RepeatingXorCipher, XorEncryptionEngine
 from ..models import ApkInspectionReport, VerificationCheck, VerificationReport
 from ..security import sha256_file
+from .arsc import parse_arsc
 from .axml import parse_axml
 from .inspector import _run_aapt2_badging
 
@@ -32,6 +35,9 @@ def verify_output_apk(
     enable_manifest_protection: bool = False,
     manifest_key_path: Path | None = None,
     manifest_record: PayloadRecord | None = None,
+    enable_arsc_protection: bool = False,
+    arsc_string_key_path: Path | None = None,
+    arsc_string_record: PayloadRecord | None = None,
     log: Callable[[str, str], None] | None = None,
 ) -> VerificationReport:
     """
@@ -400,6 +406,106 @@ def verify_output_apk(
                     name="Protected AndroidManifest.xml payload integrity",
                     status="fail",
                     detail=str(exc),
+                )
+            )
+
+    # 7c. RESOURCES.ARSC reference, aapt2 dump resources, and companion string checks
+    if enable_arsc_protection:
+        try:
+            with zipfile.ZipFile(output_apk_path, "r") as zf:
+                if "resources.arsc" not in zf.namelist():
+                    raise ValueError("Output APK is missing resources.arsc.")
+                arsc_info = zf.getinfo("resources.arsc")
+                if arsc_info.compress_type != zipfile.ZIP_STORED:
+                    raise ValueError("resources.arsc must be stored uncompressed (ZIP_STORED) for Android 11+.")
+                arsc_bytes = zf.read("resources.arsc")
+                parsed_arsc = parse_arsc(arsc_bytes)
+                missing_paths: list[str] = []
+                total_paths = 0
+                for pkg in parsed_arsc.packages:
+                    for idx in pkg.file_path_indices:
+                        if 0 <= idx < len(parsed_arsc.global_strings.strings):
+                            total_paths += 1
+                            p_str = parsed_arsc.global_strings.strings[idx]
+                            if p_str not in names:
+                                missing_paths.append(p_str)
+                if missing_paths:
+                    raise ValueError(
+                        f"Dangling resource path reference(s) in resources.arsc: {', '.join(missing_paths[:5])}"
+                    )
+                if SHIELD_ARSC_META_ASSET not in zf.namelist():
+                    raise ValueError(f"Missing ARSC metadata asset: {SHIELD_ARSC_META_ASSET}")
+                if arsc_string_record is not None and arsc_string_key_path is not None:
+                    if not arsc_string_key_path.is_file():
+                        raise ValueError("Missing server-side ARSC string key for verification.")
+                    s_key = arsc_string_key_path.read_bytes()
+                    arsc_meta_txt = zf.read(SHIELD_ARSC_META_ASSET).decode("utf-8")
+                    if s_key.hex() in arsc_meta_txt.lower():
+                        raise ValueError("Security check failed: raw ARSC string key leaked into arsc_meta.json.")
+                    if SHIELD_ARSC_STRINGS_ASSET not in zf.namelist():
+                        raise ValueError(f"Missing ARSC string companion payload: {SHIELD_ARSC_STRINGS_ASSET}")
+                    engine = XorEncryptionEngine(default_chunk_size=arsc_string_record.chunk_size)
+                    with zf.open(SHIELD_ARSC_STRINGS_ASSET, "r") as enc_s:
+                        ok, reason = engine.verify_encrypted_stream(
+                            enc_s,
+                            s_key,
+                            expected_size=arsc_string_record.original_size,
+                            expected_enc_sha256=arsc_string_record.encrypted_sha256,
+                            expected_plain_sha256=arsc_string_record.integrity_hash,
+                            payload_type="binary",
+                            chunk_size=arsc_string_record.chunk_size,
+                        )
+                    if not ok:
+                        raise ValueError(f"ARSC companion string payload check failed: {reason}")
+            checks.append(
+                VerificationCheck(
+                    name="RESOURCES.ARSC integrity & references",
+                    status="pass",
+                    detail=(
+                        f"Uncompressed resources.arsc valid ({len(parsed_arsc.packages)} pkg(s), "
+                        f"all {total_paths} res/ file path reference(s) resolve inside APK)."
+                    ),
+                )
+            )
+        except Exception as exc:
+            checks.append(
+                VerificationCheck(
+                    name="RESOURCES.ARSC integrity & references",
+                    status="fail",
+                    detail=str(exc),
+                )
+            )
+
+        if toolchain.aapt2:
+            proc = subprocess.run(
+                [toolchain.aapt2, "dump", "resources", str(output_apk_path)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0:
+                checks.append(
+                    VerificationCheck(
+                        name="aapt2 resource table validation",
+                        status="pass",
+                        detail="aapt2 dump resources parsed the obfuscated resources.arsc cleanly.",
+                    )
+                )
+            else:
+                checks.append(
+                    VerificationCheck(
+                        name="aapt2 resource table validation",
+                        status="fail",
+                        detail=f"aapt2 dump resources failed: {(proc.stderr or proc.stdout).strip()[:250]}",
+                    )
+                )
+        else:
+            checks.append(
+                VerificationCheck(
+                    name="aapt2 resource table validation",
+                    status="not_performed",
+                    detail="aapt2 tool not available.",
                 )
             )
 

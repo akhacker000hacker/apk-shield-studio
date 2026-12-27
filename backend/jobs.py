@@ -29,6 +29,7 @@ from .models import (
     ProtectionSettings,
     VerificationReport,
 )
+from .pipeline.arsc_protector import preview_apk_arsc, protect_arsc
 from .pipeline.inspector import inspect_apk
 from .pipeline.manifest_protector import (
     MANIFEST_COMPATIBILITY_NOTICE,
@@ -74,6 +75,10 @@ class JobRecord:
     manifest_record: PayloadRecord | None = None
     manifest_restoration: ManifestRestorationReport | None = None
     restored_apk_path: Path | None = None
+    arsc_preview: dict[str, Any] | None = None
+    arsc_report: dict[str, Any] | None = None
+    arsc_string_key_path: Path | None = None
+    arsc_mapping_path: Path | None = None
     logs: list[LogEntry] = field(default_factory=list)
     version: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -130,6 +135,8 @@ class JobRecord:
                 key_metadata=self.key_metadata,
                 verification=self.verification,
                 manifest_restoration=self.manifest_restoration,
+                arsc_preview=self.arsc_preview,
+                arsc_report=self.arsc_report,
                 download_ready=download_ready,
                 download_url=f"/api/jobs/{self.job_id}/download" if download_ready else None,
                 manifest_restore_ready=manifest_restore_ready,
@@ -193,8 +200,15 @@ class JobManager:
         record.set_stage(JobStage.INSPECTING, status="inspected")
         record.add_log("INFO", JobStage.INSPECTING.value, "Validating ZIP safety and inspecting APK structure...")
         report = inspect_apk(record.input_apk_path, display_filename=record.original_filename)
+        arsc_preview: dict[str, Any] | None = None
+        if report.has_resources_arsc:
+            try:
+                arsc_preview = preview_apk_arsc(record.input_apk_path)
+            except Exception as exc:
+                record.add_log("WARN", JobStage.INSPECTING.value, f"ARSC preview analysis skipped: {exc}")
         with record.lock:
             record.inspection = report
+            record.arsc_preview = arsc_preview
             record.updated_at = _utcnow()
         record.add_log(
             "INFO",
@@ -202,6 +216,7 @@ class JobManager:
             (
                 f"Inspection complete: package={report.package_name or 'unknown'}, "
                 f"DEX files={report.total_dex_files}, native libs={report.native_library_count}, "
+                f"resource types={arsc_preview.get('total_resource_types', 0) if arsc_preview else 0}, "
                 f"warnings={len(report.warnings)}."
             ),
         )
@@ -229,15 +244,19 @@ class JobManager:
             record.manifest_restoration = None
             record.restored_apk_path = None
             record.manifest_record = None
+            record.arsc_report = None
             record.status = "queued"
             record.stage = JobStage.EXTRACTING
             record.updated_at = _utcnow()
             record.version += 1
 
-        # Remove any stale server-side manifest key from a prior build on this job.
-        if record.manifest_key_path is not None:
-            shred_and_remove_file(record.manifest_key_path)
-            record.manifest_key_path = None
+        # Remove any stale server-side keys/mappings from a prior build on this job.
+        for stale in (record.manifest_key_path, record.arsc_string_key_path, record.arsc_mapping_path):
+            if stale is not None:
+                shred_and_remove_file(stale)
+        record.manifest_key_path = None
+        record.arsc_string_key_path = None
+        record.arsc_mapping_path = None
 
         # Extract ephemeral credentials into closure, then wipe from model copy.
         ks_alias = settings.keystore_alias
@@ -296,6 +315,7 @@ class JobManager:
             bundle = None
             runtime = None
             manifest_bundle = None
+            arsc_bundle = None
             all_entries: list[ProtectionEntryMetadata] = []
 
             # Stage 3: Extracting selected files
@@ -310,7 +330,7 @@ class JobManager:
                 extracted = []
                 record.add_log("INFO", JobStage.EXTRACTING.value, "DEX XOR protection disabled; original DEX files will be preserved untouched.")
 
-            # Stage 4: Encrypting selected payloads (DEX and/or AndroidManifest.xml independently)
+            # Stage 4: Encrypting selected payloads (DEX, Manifest, and/or RESOURCES.ARSC independently)
             record.set_stage(JobStage.ENCRYPTING, status="processing")
             if settings.enable_dex_protection:
                 bundle = encrypt_dex_payloads(
@@ -356,15 +376,56 @@ class JobManager:
             else:
                 record.add_log("INFO", JobStage.ENCRYPTING.value, "AndroidManifest.xml XOR protection disabled.")
 
-            # Determine restoration mode label across all 4 combinations.
-            if settings.enable_dex_protection and settings.enable_manifest_protection:
-                restoration_mode = "runtime_classloader+pre_install_rebuild"
-            elif settings.enable_dex_protection:
-                restoration_mode = "runtime_classloader"
-            elif settings.enable_manifest_protection:
-                restoration_mode = "pre_install_rebuild"
-            else:
-                restoration_mode = "none"
+            if settings.enable_arsc_protection:
+                if not inspection.has_resources_arsc:
+                    raise ValueError("APK does not contain resources.arsc.")
+                arsc_name_on = bool(settings.arsc_full_safe or settings.arsc_name_obfuscation)
+                arsc_str_on = bool(settings.arsc_full_safe or settings.arsc_string_obfuscation)
+                arsc_meta_on = bool(settings.arsc_full_safe or settings.arsc_metadata_obfuscation)
+                if not (arsc_name_on or arsc_str_on or arsc_meta_on):
+                    raise ValueError("Select at least one RESOURCES.ARSC protection mode (Name, String, Metadata, or Full Safe).")
+                arsc_bundle = protect_arsc(
+                    input_apk_path=record.input_apk_path,
+                    work_dir=work_dir / "arsc_protected",
+                    server_keys_dir=server_keys_dir,
+                    name_obfuscation=arsc_name_on,
+                    string_obfuscation=arsc_str_on,
+                    metadata_obfuscation=arsc_meta_on,
+                    key_length=settings.key_length,
+                    log=make_logger(JobStage.ENCRYPTING),
+                )
+                with record.lock:
+                    record.arsc_string_key_path = arsc_bundle.string_key_path
+                    record.arsc_mapping_path = arsc_bundle.mapping_path
+                    record.arsc_report = dict(arsc_bundle.report_dict)
+                if arsc_bundle.string_record is not None:
+                    srec = arsc_bundle.string_record
+                    all_entries.append(
+                        ProtectionEntryMetadata(
+                            original_filename=srec.original_filename,
+                            protected_filename=srec.protected_filename,
+                            original_size=srec.original_size,
+                            protected_size=srec.protected_size,
+                            algorithm=srec.algorithm,
+                            key_id=srec.key_id,
+                            integrity_hash=srec.integrity_hash,
+                            encrypted_sha256=srec.encrypted_sha256,
+                            payload_type="binary",
+                            order_index=srec.order_index,
+                            restoration_method="pre_install_rebuild",
+                            chunk_size=srec.chunk_size,
+                        )
+                    )
+
+            # Determine restoration mode label across all combinations.
+            mode_parts: list[str] = []
+            if settings.enable_dex_protection:
+                mode_parts.append("runtime_classloader")
+            if settings.enable_manifest_protection:
+                mode_parts.append("pre_install_rebuild")
+            if settings.enable_arsc_protection:
+                mode_parts.append("arsc_table_obfuscation")
+            restoration_mode = "+".join(mode_parts) if mode_parts else "none"
 
             # Build sanitized metadata summary (NEVER contains raw encryption key bytes).
             combined_meta = KeyMetadataSummary(
@@ -401,6 +462,7 @@ class JobManager:
                     "securityNotice": OBFUSCATION_NOTICE,
                     "dexProtected": settings.enable_dex_protection,
                     "manifestProtected": settings.enable_manifest_protection,
+                    "arscProtected": settings.enable_arsc_protection,
                     "restorationMode": restoration_mode,
                     "entries": [e.model_dump() for e in all_entries],
                 }
@@ -435,20 +497,24 @@ class JobManager:
                 manifest_bundle=manifest_bundle,
                 enable_manifest_protection=settings.enable_manifest_protection,
                 protection_meta_path=protection_meta_path,
+                arsc_bundle=arsc_bundle,
+                enable_arsc_protection=settings.enable_arsc_protection,
                 log=make_logger(JobStage.REBUILDING),
             )
+            if arsc_bundle is not None:
+                arsc_bundle.report_dict["apk_rebuild_status"] = "pass"
 
             # Stage 7: Signing APK
             record.set_stage(JobStage.SIGNING, status="processing")
             stem = Path(record.original_filename).stem
-            if settings.enable_dex_protection and settings.enable_manifest_protection:
-                suffix = "shielded-manifest-xor"
-            elif settings.enable_dex_protection:
-                suffix = "shielded"
-            elif settings.enable_manifest_protection:
-                suffix = "manifest-xor"
-            else:
-                suffix = "rebuilt"
+            suffix_parts: list[str] = []
+            if settings.enable_dex_protection:
+                suffix_parts.append("shielded")
+            if settings.enable_manifest_protection:
+                suffix_parts.append("manifest-xor")
+            if settings.enable_arsc_protection:
+                suffix_parts.append("arsc-obf")
+            suffix = "-".join(suffix_parts) if suffix_parts else "rebuilt"
             out_name = f"{stem}-{suffix}.apk" if settings.apk_signing else f"{stem}-{suffix}-unsigned.apk"
             final_apk_path = record.job_dir / out_name
             signing_mode_used: str | None = None
@@ -485,11 +551,28 @@ class JobManager:
                     enable_manifest_protection=settings.enable_manifest_protection,
                     manifest_key_path=manifest_bundle.key_path if manifest_bundle else None,
                     manifest_record=manifest_bundle.record if manifest_bundle else None,
+                    enable_arsc_protection=settings.enable_arsc_protection,
+                    arsc_string_key_path=arsc_bundle.string_key_path if arsc_bundle else None,
+                    arsc_string_record=arsc_bundle.string_record if arsc_bundle else None,
                     log=make_logger(JobStage.VERIFYING),
                 )
+                if arsc_bundle is not None:
+                    checks_map = {c.name: c.status for c in verification.checks}
+                    arsc_bundle.report_dict["reference_validation_status"] = checks_map.get(
+                        "RESOURCES.ARSC integrity & references", "not_performed"
+                    )
+                    arsc_bundle.report_dict["aapt2_resource_status"] = checks_map.get(
+                        "aapt2 resource table validation", "not_performed"
+                    )
+                    arsc_bundle.report_dict["apk_signature_status"] = checks_map.get(
+                        "APK signature verification", "not_performed"
+                    )
+                    arsc_bundle.report_dict["installation_test_status"] = "not_performed"
                 with record.lock:
                     record.verification = verification
                     record.output_apk_path = final_apk_path if verification.verified else None
+                    if arsc_bundle is not None:
+                        record.arsc_report = dict(arsc_bundle.report_dict)
                 if not verification.verified:
                     raise RuntimeError("Output APK failed verification checks. Download withheld.")
             else:
@@ -513,6 +596,10 @@ class JobManager:
                 with record.lock:
                     record.verification = verification
                     record.output_apk_path = final_apk_path
+                    if arsc_bundle is not None:
+                        arsc_bundle.report_dict["reference_validation_status"] = "not_performed"
+                        arsc_bundle.report_dict["apk_signature_status"] = "not_performed"
+                        record.arsc_report = dict(arsc_bundle.report_dict)
                 record.add_log("WARN", JobStage.VERIFYING.value, "Output verification skipped per user setting.")
 
             # Stage 9: Completed
@@ -624,8 +711,9 @@ class JobManager:
             if record is None or record.owner_hash != owner_hash:
                 return False
             self._jobs.pop(job_id, None)
-        if record.manifest_key_path is not None:
-            shred_and_remove_file(record.manifest_key_path)
+        for p in (record.manifest_key_path, record.arsc_string_key_path, record.arsc_mapping_path):
+            if p is not None:
+                shred_and_remove_file(p)
         safe_rmtree(record.job_dir)
         return True
 
@@ -638,8 +726,9 @@ class JobManager:
                     expired_ids.append(jid)
             removed = [self._jobs.pop(jid) for jid in expired_ids]
         for rec in removed:
-            if rec.manifest_key_path is not None:
-                shred_and_remove_file(rec.manifest_key_path)
+            for p in (rec.manifest_key_path, rec.arsc_string_key_path, rec.arsc_mapping_path):
+                if p is not None:
+                    shred_and_remove_file(p)
             safe_rmtree(rec.job_dir)
         return len(removed)
 

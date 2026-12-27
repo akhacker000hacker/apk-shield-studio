@@ -755,6 +755,34 @@ code {
   flex-wrap: wrap;
 }
 
+.arsc-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-left: 8px;
+  border-left: 2px solid var(--border-strong);
+}
+
+.arsc-sub-row {
+  padding: 8px 10px;
+}
+
+.arsc-summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.arsc-chip {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
 .toggle-row,
 .select-row {
   display: flex;

@@ -195,6 +195,57 @@
       tbody.appendChild(tr);
     }
 
+    // ARSC Analysis Preview (dynamically discovered resource types).
+    const arscSec = $("arsc-preview-section");
+    const arscPreview = job.arsc_preview;
+    if (arscPreview && arscPreview.has_resources_arsc) {
+      arscSec.classList.remove("hidden");
+      const types =
+        (job.arsc_report && job.arsc_report.types_comparison) ||
+        arscPreview.types ||
+        [];
+      $("arsc-preview-meta").textContent = `${types.length} types • ${arscPreview.total_entries} entries`;
+      const strip = $("arsc-summary-strip");
+      strip.innerHTML = "";
+      const chips = [
+        `Configs: ${arscPreview.config_count}`,
+        `Locales: ${arscPreview.locale_count}`,
+        `Res Paths: ${arscPreview.resource_file_path_count}`,
+        `Strings Eligible: ${arscPreview.string_analysis?.eligible_strings ?? 0}/${arscPreview.string_analysis?.total_strings ?? 0}`,
+        `Framework Refs: ${arscPreview.framework_reference_count}`,
+      ];
+      if (arscPreview.dynamic_lookup_guard_active) {
+        chips.push(`getIdentifier Guard: ON`);
+      }
+      for (const text of chips) {
+        const span = document.createElement("span");
+        span.className = "arsc-chip";
+        span.textContent = text;
+        strip.appendChild(span);
+      }
+
+      const tbodyArsc = $("arsc-preview-body");
+      tbodyArsc.innerHTML = "";
+      for (const t of types) {
+        const tr = document.createElement("tr");
+        [
+          { text: t.type_name, cls: "dex-name" },
+          { text: `${t.total_entries}` },
+          { text: `${t.eligible_entries}` },
+          { text: `${t.protected_entries ?? 0}` },
+          { text: `${t.skipped_entries ?? 0}` },
+        ].forEach((c) => {
+          const td = document.createElement("td");
+          td.textContent = c.text;
+          if (c.cls) td.className = c.cls;
+          tr.appendChild(td);
+        });
+        tbodyArsc.appendChild(tr);
+      }
+    } else {
+      arscSec.classList.add("hidden");
+    }
+
     // Compatibility warnings.
     const warnings = ins.warnings || [];
     $("warnings-count").textContent = `${warnings.length}`;
@@ -280,7 +331,7 @@
 
   function renderOutput(job) {
     const panel = $("output-panel");
-    if (!job || (!job.verification && !job.key_metadata)) {
+    if (!job || (!job.verification && !job.key_metadata && !job.arsc_report)) {
       panel.classList.add("hidden");
       return;
     }
@@ -381,6 +432,69 @@
       }
     } else {
       restoreCard.classList.add("hidden");
+    }
+
+    // Resource Protection Report (ARSC)
+    const arscBox = $("arsc-report-box");
+    const arscList = $("arsc-report-list");
+    const arscDiffWrap = $("arsc-diff-wrap");
+    const arscDiffBody = $("arsc-diff-body");
+    if (job.arsc_report) {
+      const ar = job.arsc_report;
+      arscBox.classList.remove("hidden");
+      const badge = $("arsc-report-badge");
+      const ok = ar.reference_validation_status === "pass" && ar.failed_transformations === 0;
+      badge.textContent = ok ? "VERIFIED" : (ar.reference_validation_status || "INFO").toUpperCase();
+      badge.className = ok ? "pill pill-pass" : "pill pill-warn";
+
+      arscList.innerHTML = "";
+      const rows = [
+        ["Modes Active", (ar.modes_active || []).join(", ") || "none"],
+        ["Entries Discovered", `${ar.total_entries_discovered} (${ar.total_resource_types} types)`],
+        ["Eligible / Names Obfuscated", `${ar.total_eligible_entries} / ${ar.total_names_obfuscated}`],
+        ["Res Paths Obfuscated", `${ar.total_paths_obfuscated}`],
+        ["Strings (Analyzed / Eligible / Companion)", `${ar.total_strings_analyzed} / ${ar.total_strings_eligible} / ${ar.total_strings_transformed}`],
+        ["Preserved / Failed", `${ar.entries_preserved_count} / ${ar.failed_transformations}`],
+        ["ARSC Size", `${fmtBytes(ar.original_arsc_size)} -> ${fmtBytes(ar.rebuilt_arsc_size)}`],
+        ["Ref Validation / Rebuild / Sig", `${ar.reference_validation_status} / ${ar.apk_rebuild_status} / ${ar.apk_signature_status}`],
+        ["Installation Test", ar.installation_test_status || "not_performed"],
+      ];
+      if (ar.string_key_id) {
+        rows.push(["String Companion Key ID", ar.string_key_id]);
+      }
+      for (const [k, val] of rows) {
+        const dt = document.createElement("dt");
+        dt.textContent = k;
+        const dd = document.createElement("dd");
+        dd.textContent = val;
+        arscList.append(dt, dd);
+      }
+
+      const samples = ar.before_after_samples || [];
+      if (samples.length > 0) {
+        arscDiffWrap.classList.remove("hidden");
+        $("arsc-diff-count").textContent = `${samples.length}`;
+        arscDiffBody.innerHTML = "";
+        for (const s of samples) {
+          const tr = document.createElement("tr");
+          [
+            { text: s.kind },
+            { text: s.before },
+            { text: s.after, cls: "dex-name" },
+          ].forEach((c) => {
+            const td = document.createElement("td");
+            td.textContent = c.text;
+            if (c.cls) td.className = c.cls;
+            tr.appendChild(td);
+          });
+          arscDiffBody.appendChild(tr);
+        }
+      } else {
+        arscDiffWrap.classList.add("hidden");
+      }
+    } else {
+      arscBox.classList.add("hidden");
+      arscDiffWrap.classList.add("hidden");
     }
 
     // Verification checks
@@ -597,9 +711,19 @@
 
     const enableDex = $("opt-enable-dex").checked;
     const enableManifest = $("opt-enable-manifest").checked;
+    const enableArsc = $("opt-enable-arsc").checked;
+    const arscFull = $("opt-arsc-full").checked;
+    const arscNames = arscFull || $("opt-arsc-names").checked;
+    const arscStrings = arscFull || $("opt-arsc-strings").checked;
+    const arscMetadata = arscFull || $("opt-arsc-metadata").checked;
     const apkSigning = $("opt-signing").checked;
     const signingMode = $("mode-custom").checked ? "custom_keystore" : "test_keystore";
     const ackWarning = $("opt-ack-signing").checked;
+
+    if (enableArsc && !(arscNames || arscStrings || arscMetadata)) {
+      showError("process-error", "Select at least one RESOURCES.ARSC protection mode.");
+      return;
+    }
 
     if (apkSigning && !ackWarning) {
       showError(
@@ -612,6 +736,11 @@
     const settings = {
       enable_dex_protection: enableDex,
       enable_manifest_protection: enableManifest,
+      enable_arsc_protection: enableArsc,
+      arsc_name_obfuscation: arscNames,
+      arsc_string_obfuscation: arscStrings,
+      arsc_metadata_obfuscation: arscMetadata,
+      arsc_full_safe: arscFull,
       algorithm: "xor-repeating-v1",
       key_length: parseInt($("opt-key-length").value, 10) || 32,
       unique_key_per_build: $("opt-unique-key").checked,
@@ -756,7 +885,32 @@
     const syncSettingsVisibility = () => {
       const dexOn = $("opt-enable-dex").checked;
       const manifestOn = $("opt-enable-manifest").checked;
-      const anyXor = dexOn || manifestOn;
+      const arscOn = $("opt-enable-arsc").checked;
+      const arscFull = $("opt-arsc-full").checked;
+
+      $("arsc-modes-box").classList.toggle("hidden", !arscOn);
+      if (arscFull) {
+        $("opt-arsc-names").checked = true;
+        $("opt-arsc-strings").checked = true;
+        $("opt-arsc-metadata").checked = true;
+      }
+      const arscBadge = $("arsc-protection-badge");
+      if (!arscOn) {
+        arscBadge.textContent = "Disabled";
+        arscBadge.className = "pill pill-not_performed";
+      } else if (arscFull || ($("opt-arsc-names").checked && $("opt-arsc-strings").checked && $("opt-arsc-metadata").checked)) {
+        arscBadge.textContent = "Full Safe (A+B+C)";
+        arscBadge.className = "pill pill-pass";
+      } else {
+        const active = [];
+        if ($("opt-arsc-names").checked) active.push("A");
+        if ($("opt-arsc-strings").checked) active.push("B");
+        if ($("opt-arsc-metadata").checked) active.push("C");
+        arscBadge.textContent = active.length ? `Mode ${active.join("+")}` : "Select mode";
+        arscBadge.className = active.length ? "pill pill-info" : "pill pill-warn";
+      }
+
+      const anyXor = dexOn || manifestOn || (arscOn && $("opt-arsc-strings").checked);
       $("key-length-row").classList.toggle("hidden", !anyXor);
       $("xor-manifest-compat-note").classList.toggle("hidden", !manifestOn);
 
@@ -793,13 +947,27 @@
     [
       "opt-enable-dex",
       "opt-enable-manifest",
+      "opt-enable-arsc",
+      "opt-arsc-names",
+      "opt-arsc-strings",
+      "opt-arsc-metadata",
+      "opt-arsc-full",
       "opt-unique-key",
       "opt-integrity",
       "opt-signing",
       "mode-test",
       "mode-custom",
     ].forEach((id) => {
-      $(id).addEventListener("change", syncSettingsVisibility);
+      $(id).addEventListener("change", (ev) => {
+        if (
+          ev.target &&
+          ["opt-arsc-names", "opt-arsc-strings", "opt-arsc-metadata"].includes(ev.target.id) &&
+          !ev.target.checked
+        ) {
+          $("opt-arsc-full").checked = false;
+        }
+        syncSettingsVisibility();
+      });
     });
     syncSettingsVisibility();
 

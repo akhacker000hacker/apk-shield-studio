@@ -365,6 +365,28 @@ async def download_restored_apk(job_id: str, request: Request):
     )
 
 
+@app.get("/api/jobs/{job_id}/arsc-preview")
+async def get_arsc_preview(job_id: str, request: Request):
+    owner_hash = _require_owner_hash(request)
+    record = job_manager.get_job(job_id, owner_hash)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if record.arsc_preview is None:
+        raise HTTPException(status_code=404, detail="ARSC preview is not available for this job.")
+    return record.arsc_preview
+
+
+@app.get("/api/jobs/{job_id}/arsc-report")
+async def get_arsc_report(job_id: str, request: Request):
+    owner_hash = _require_owner_hash(request)
+    record = job_manager.get_job(job_id, owner_hash)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if record.arsc_report is None:
+        raise HTTPException(status_code=404, detail="ARSC protection report is not available for this job.")
+    return record.arsc_report
+
+
 @app.delete("/api/jobs/{job_id}")
 async def delete_job(job_id: str, request: Request):
     owner_hash = _require_owner_hash(request)

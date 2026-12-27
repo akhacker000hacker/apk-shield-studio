@@ -164,6 +164,29 @@
             </div>
           </div>
 
+          <!-- ARSC Analysis Preview (populated automatically on upload) -->
+          <div class="sub-section hidden" id="arsc-preview-section">
+            <div class="sub-header">
+              <h3>RESOURCES.ARSC Analysis Preview</h3>
+              <span class="mono-meta" id="arsc-preview-meta">0 types</span>
+            </div>
+            <div class="arsc-summary-strip mono" id="arsc-summary-strip"></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Type</th>
+                    <th>Total</th>
+                    <th>Eligible</th>
+                    <th>Protected</th>
+                    <th>Skipped</th>
+                  </tr>
+                </thead>
+                <tbody id="arsc-preview-body"></tbody>
+              </table>
+            </div>
+          </div>
+
           <!-- Compatibility Warnings -->
           <div class="sub-section" id="warnings-section">
             <div class="sub-header">
@@ -226,6 +249,58 @@
                   Runtime manifest decryption is not possible on Android because Package Manager parses <code>AndroidManifest.xml</code> before app startup.
                   Use the pre-install restoration action in the Output panel to rebuild a signed APK containing the original compiled manifest.
                 </p>
+              </div>
+            </div>
+
+            <!-- RESOURCES.ARSC Protection Card -->
+            <div class="xor-section-card" id="arsc-section-card">
+              <div class="xor-section-header">
+                <h3>RESOURCES.ARSC PROTECTION</h3>
+                <span class="pill pill-not_performed" id="arsc-protection-badge">Disabled</span>
+              </div>
+
+              <label class="xor-option-row" for="opt-enable-arsc">
+                <input type="checkbox" id="opt-enable-arsc" class="xor-check" />
+                <div class="toggle-copy">
+                  <span class="toggle-title">Enable Advanced RESOURCES.ARSC Protection</span>
+                  <span class="toggle-desc">
+                    Obfuscate resource entry names and file paths while keeping <code>resources.arsc</code> valid and Android-installable (never replaced with raw XOR ciphertext).
+                  </span>
+                </div>
+              </label>
+
+              <div class="arsc-modes hidden" id="arsc-modes-box">
+                <label class="xor-option-row arsc-sub-row" for="opt-arsc-names">
+                  <input type="checkbox" id="opt-arsc-names" class="xor-check" checked />
+                  <div class="toggle-copy">
+                    <span class="toggle-title">A. Resource Name Obfuscation</span>
+                    <span class="toggle-desc">Replaces eligible <code>keyStrings</code> entry names with opaque IDs (e.g., <code>r_a81f02</code>). Resource IDs and XML references remain intact.</span>
+                  </div>
+                </label>
+
+                <label class="xor-option-row arsc-sub-row" for="opt-arsc-strings">
+                  <input type="checkbox" id="opt-arsc-strings" class="xor-check" />
+                  <div class="toggle-copy">
+                    <span class="toggle-title">B. Eligible String Value Obfuscation</span>
+                    <span class="toggle-desc">Analyzes string values, skips format/URL/manifest/styled entries, and stores eligible strings in a reversible XOR companion payload (live UI strings stay readable).</span>
+                  </div>
+                </label>
+
+                <label class="xor-option-row arsc-sub-row" for="opt-arsc-metadata">
+                  <input type="checkbox" id="opt-arsc-metadata" class="xor-check" />
+                  <div class="toggle-copy">
+                    <span class="toggle-title">C. Resource Metadata &amp; Path Obfuscation</span>
+                    <span class="toggle-desc">Anonymizes <code>res/</code> file paths in both <code>resources.arsc</code> and APK ZIP (preserving extensions like <code>.xml</code>, <code>.png</code>, <code>.9.png</code>).</span>
+                  </div>
+                </label>
+
+                <label class="xor-option-row arsc-sub-row" for="opt-arsc-full">
+                  <input type="checkbox" id="opt-arsc-full" class="xor-check" />
+                  <div class="toggle-copy">
+                    <span class="toggle-title">D. Full Safe Resource Table Protection</span>
+                    <span class="toggle-desc">Enables modes A + B + C together with full reference validation and reversible server-side mapping.</span>
+                  </div>
+                </label>
               </div>
             </div>
 
@@ -431,6 +506,33 @@
               </button>
             </div>
             <div class="inline-alert inline-alert-error hidden" id="restore-error" role="alert"></div>
+          </div>
+
+          <div class="key-meta-box hidden" id="arsc-report-box">
+            <div class="sub-header">
+              <h3>Resource Protection Report</h3>
+              <span class="pill pill-pass" id="arsc-report-badge">VALID</span>
+            </div>
+            <dl class="kv-list mono" id="arsc-report-list"></dl>
+
+            <div class="sub-section hidden" id="arsc-diff-wrap">
+              <div class="sub-header">
+                <h3>Before / After Comparison (Sample)</h3>
+                <span class="mono-meta" id="arsc-diff-count">0</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Kind</th>
+                      <th>Before</th>
+                      <th>After</th>
+                    </tr>
+                  </thead>
+                  <tbody id="arsc-diff-body"></tbody>
+                </table>
+              </div>
+            </div>
           </div>
 
           <div class="sub-section">
