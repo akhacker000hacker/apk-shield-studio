@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+data/
+android-runtime/build/
+*.p12
+*.jks
+*.keystore
+*.log
+.DS_Store

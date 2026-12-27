@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>APK Shield Studio — DEX XOR Protection &amp; Runtime Decryption Platform</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2322ff7a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E" />
+  <meta name="description" content="Inspect Android APKs, apply configurable streaming XOR obfuscation to DEX payloads, integrate a runtime loader, rebuild, sign, and verify output APKs." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>APK Shield Studio</h1>
+          <span class="brand-subtitle">DEX Obfuscation &amp; Runtime Pipeline</span>
+        </div>
+      </div>
+
+      <div class="topbar-meta">
+        <div class="toolchain-pill" id="toolchain-status" title="Android SDK toolchain status">
+          <span class="status-dot" id="toolchain-dot"></span>
+          <span id="toolchain-label">Checking SDK...</span>
+        </div>
+        <span class="disclaimer-tag">XOR = Obfuscation Only</span>
+      </div>
+    </header>
+
+    <!-- Honest Security Disclaimer Banner -->
+    <div class="security-banner" role="note">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <circle cx="12" cy="12" r="10"></circle>
+        <line x1="12" y1="8" x2="12" y2="12"></line>
+        <line x1="12" y1="16" x2="12.01" y2="16"></line>
+      </svg>
+      <span>
+        Repeating-key XOR is <strong>obfuscation against casual static inspection</strong>, not strong cryptographic security.
+        It does not make an APK impossible to reverse engineer. APKs are never executed on the server; files auto-expire after <span id="retention-label">60</span> minutes.
+      </span>
+    </div>
+
+    <main class="main-grid">
+      <!-- LEFT COLUMN: Upload, Inspection, Settings -->
+      <div class="column-primary">
+        <!-- Upload Card -->
+        <section class="panel" id="upload-panel">
+          <div class="panel-header">
+            <h2>Source APK</h2>
+            <span class="mono-meta" id="max-size-label">Max 250 MB</span>
+          </div>
+
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Upload APK file by clicking or dragging and dropping">
+            <input type="file" id="apk-file-input" accept=".apk,application/vnd.android.package-archive" hidden />
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+            </div>
+            <p class="dropzone-title">Drag &amp; drop an Android APK here</p>
+            <p class="dropzone-sub">Validated statically against ZIP path traversal &amp; corruption. Never executed.</p>
+            <div class="dropzone-actions">
+              <button type="button" class="btn btn-primary" id="btn-upload-trigger">Upload APK</button>
+            </div>
+          </div>
+
+          <div class="sample-bar">
+            <span class="sample-label">Or compile a real test APK:</span>
+            <div class="sample-buttons" id="sample-buttons">
+              <button type="button" class="btn btn-ghost btn-sm" data-sample="single-dex">Single-DEX</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-sample="multidex">Multidex (3)</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-sample="native-libs">Native Libs</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-sample="custom-app">Custom App</button>
+            </div>
+          </div>
+
+          <div class="inline-alert inline-alert-error hidden" id="upload-error" role="alert"></div>
+        </section>
+
+        <!-- APK Inspection Information Card -->
+        <section class="panel hidden" id="inspection-panel">
+          <div class="panel-header">
+            <h2>APK Inspection Report</h2>
+            <div class="header-actions">
+              <span class="mono-meta" id="inspection-source">zip+axml</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-job">Clear</button>
+            </div>
+          </div>
+
+          <div class="apk-summary-header">
+            <div class="apk-identity">
+              <div class="apk-pkg mono" id="apk-package-name">—</div>
+              <div class="apk-filename" id="apk-filename">—</div>
+            </div>
+            <div class="apk-sha-badge mono" id="apk-sha-short" title="Input APK SHA-256">SHA-256: —</div>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="metric-cell">
+              <span class="metric-label">File Size</span>
+              <span class="metric-value mono" id="meta-file-size">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Version</span>
+              <span class="metric-value mono" id="meta-version">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">SDK Target</span>
+              <span class="metric-value mono" id="meta-sdk">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Total DEX Files</span>
+              <span class="metric-value mono accent-text" id="meta-dex-count">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Total DEX Size</span>
+              <span class="metric-value mono" id="meta-dex-size">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Native ABIs</span>
+              <span class="metric-value mono" id="meta-abis">None</span>
+            </div>
+            <div class="metric-cell metric-span-2">
+              <span class="metric-label">Application Class</span>
+              <span class="metric-value mono" id="meta-app-class">&lt;default&gt;</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Resources / Assets</span>
+              <span class="metric-value mono" id="meta-res-assets">—</span>
+            </div>
+          </div>
+
+          <!-- Dynamic DEX list -->
+          <div class="sub-section">
+            <div class="sub-header">
+              <h3>Detected DEX Payloads (Ordered)</h3>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-dex">Collapse</button>
+            </div>
+            <div class="table-wrap" id="dex-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Entry</th>
+                    <th>Size</th>
+                    <th>Magic</th>
+                    <th>SHA-256</th>
+                  </tr>
+                </thead>
+                <tbody id="dex-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Compatibility Warnings -->
+          <div class="sub-section" id="warnings-section">
+            <div class="sub-header">
+              <h3>Compatibility &amp; Pre-Flight Notices</h3>
+              <span class="mono-meta" id="warnings-count">0</span>
+            </div>
+            <ul class="warning-list" id="warning-list"></ul>
+          </div>
+        </section>
+
+        <!-- Protection Settings Panel -->
+        <section class="panel" id="settings-panel">
+          <div class="panel-header">
+            <h2>Protection Configuration</h2>
+            <span class="mono-meta">Modular Engine</span>
+          </div>
+
+          <div class="settings-grid">
+            <label class="toggle-row" for="opt-enable-dex">
+              <div class="toggle-copy">
+                <span class="toggle-title">Enable DEX protection</span>
+                <span class="toggle-desc">Extract and replace all root <code>classes*.dex</code> files with encrypted payloads and runtime stub.</span>
+              </div>
+              <input type="checkbox" id="opt-enable-dex" class="switch" checked />
+            </label>
+
+            <label class="toggle-row" for="opt-xor-enabled">
+              <div class="toggle-copy">
+                <span class="toggle-title">XOR obfuscation (<code>xor-repeating-v1</code>)</span>
+                <span class="toggle-desc">Streaming 64 KiB chunked transformation. Obfuscation only, not cryptographic secrecy.</span>
+              </div>
+              <input type="checkbox" id="opt-xor-enabled" class="switch" checked />
+            </label>
+
+            <div class="select-row" id="key-length-row">
+              <div class="toggle-copy">
+                <span class="toggle-title">Key length (bytes)</span>
+                <span class="toggle-desc">CSPRNG-generated key length for repeating-key XOR stream.</span>
+              </div>
+              <select id="opt-key-length" class="input-select mono">
+                <option value="16">16 bytes</option>
+                <option value="32" selected>32 bytes</option>
+                <option value="64">64 bytes</option>
+                <option value="128">128 bytes</option>
+              </select>
+            </div>
+
+            <label class="toggle-row" for="opt-unique-key">
+              <div class="toggle-copy">
+                <span class="toggle-title">Unique key per build</span>
+                <span class="toggle-desc">Generate a fresh cryptographically random key on every build run.</span>
+              </div>
+              <input type="checkbox" id="opt-unique-key" class="switch" checked />
+            </label>
+
+            <label class="toggle-row" for="opt-integrity">
+              <div class="toggle-copy">
+                <span class="toggle-title">Runtime integrity verification</span>
+                <span class="toggle-desc">Verify SHA-256 of key, ciphertext, plaintext, and DEX magic at startup. Fails fast on mismatch.</span>
+              </div>
+              <input type="checkbox" id="opt-integrity" class="switch" checked />
+            </label>
+
+            <label class="toggle-row" for="opt-signing">
+              <div class="toggle-copy">
+                <span class="toggle-title">APK signing (<code>apksigner</code>)</span>
+                <span class="toggle-desc">Sign aligned output with APK Signature Schemes v1/v2/v3 according to minSdk.</span>
+              </div>
+              <input type="checkbox" id="opt-signing" class="switch" checked />
+            </label>
+
+            <!-- Signing Mode Drawer -->
+            <div class="signing-box" id="signing-box">
+              <div class="radio-tabs" role="radiogroup" aria-label="Signing mode">
+                <label class="radio-tab">
+                  <input type="radio" name="signing-mode" id="mode-test" value="test_keystore" checked />
+                  <span>Generate test keystore</span>
+                </label>
+                <label class="radio-tab">
+                  <input type="radio" name="signing-mode" id="mode-custom" value="custom_keystore" />
+                  <span>Use your keystore</span>
+                </label>
+              </div>
+
+              <div class="custom-ks-fields hidden" id="custom-ks-fields">
+                <div class="field-group">
+                  <label for="ks-file">Keystore file (.jks, .keystore, .p12)</label>
+                  <input type="file" id="ks-file" accept=".jks,.keystore,.p12,.pfx" class="input-file" />
+                </div>
+                <div class="field-row-2">
+                  <div class="field-group">
+                    <label for="ks-alias">Key alias</label>
+                    <input type="text" id="ks-alias" class="input-text mono" placeholder="upload-key" autocomplete="off" />
+                  </div>
+                  <div class="field-group">
+                    <label for="ks-store-pass">Store password</label>
+                    <input type="password" id="ks-store-pass" class="input-text mono" placeholder="••••••••" autocomplete="off" />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label for="ks-key-pass">Key password (optional, defaults to store password)</label>
+                  <input type="password" id="ks-key-pass" class="input-text mono" placeholder="Same as store password" autocomplete="off" />
+                </div>
+              </div>
+
+              <div class="signing-warning">
+                <label class="ack-row" for="opt-ack-signing">
+                  <input type="checkbox" id="opt-ack-signing" />
+                  <span>
+                    I understand that replacing an app's signing key breaks update compatibility.
+                    To publish updates to an existing app on devices or Google Play, I must use its original signing keystore.
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <label class="toggle-row" for="opt-debug-logs">
+              <div class="toggle-copy">
+                <span class="toggle-title">Debug logging (runtime)</span>
+                <span class="toggle-desc">Emit diagnostic logs under Logcat tag <code>APKShieldRuntime</code> during startup.</span>
+              </div>
+              <input type="checkbox" id="opt-debug-logs" class="switch" />
+            </label>
+
+            <label class="toggle-row" for="opt-verify-output">
+              <div class="toggle-copy">
+                <span class="toggle-title">Output APK verification</span>
+                <span class="toggle-desc">Run ZIP CRC, zipalign, apksigner verify, aapt2 badging, stub DEX, and payload round-trip checks.</span>
+              </div>
+              <input type="checkbox" id="opt-verify-output" class="switch" checked />
+            </label>
+          </div>
+
+          <div class="panel-footer">
+            <div class="inline-alert inline-alert-error hidden" id="process-error" role="alert"></div>
+            <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-start-process" disabled>
+              Build Protected APK
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT COLUMN: Progress, Live Logs, Verification & Download, Recent Jobs -->
+      <div class="column-secondary">
+        <!-- Processing Progress Card -->
+        <section class="panel" id="progress-panel">
+          <div class="panel-header">
+            <h2>Processing Pipeline</h2>
+            <span class="status-badge status-idle" id="job-status-badge">Idle</span>
+          </div>
+
+          <div class="progress-summary">
+            <div class="progress-meta">
+              <span class="progress-stage-text" id="progress-stage-text">Upload an APK to begin</span>
+              <span class="mono progress-pct" id="progress-pct">0%</span>
+            </div>
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-bar-track">
+              <div class="progress-fill" id="progress-fill" style="width: 0%;"></div>
+            </div>
+          </div>
+
+          <ol class="stepper" id="pipeline-stepper">
+            <li data-stage="uploading"><span class="step-idx">1</span><span class="step-name">Uploading APK</span></li>
+            <li data-stage="inspecting"><span class="step-idx">2</span><span class="step-name">Inspecting APK</span></li>
+            <li data-stage="extracting"><span class="step-idx">3</span><span class="step-name">Extracting DEX files</span></li>
+            <li data-stage="encrypting"><span class="step-idx">4</span><span class="step-name">Encrypting DEX payloads</span></li>
+            <li data-stage="generating_runtime"><span class="step-idx">5</span><span class="step-name">Generating runtime component</span></li>
+            <li data-stage="rebuilding"><span class="step-idx">6</span><span class="step-name">Rebuilding APK</span></li>
+            <li data-stage="signing"><span class="step-idx">7</span><span class="step-name">Signing APK</span></li>
+            <li data-stage="verifying"><span class="step-idx">8</span><span class="step-name">Verifying output</span></li>
+            <li data-stage="completed"><span class="step-idx">9</span><span class="step-name">Completed</span></li>
+          </ol>
+        </section>
+
+        <!-- Output & Verification Card -->
+        <section class="panel hidden" id="output-panel">
+          <div class="panel-header">
+            <h2>Verification &amp; Output</h2>
+            <span class="status-badge" id="verify-badge">—</span>
+          </div>
+
+          <div class="output-file-card" id="output-file-card">
+            <div class="output-file-info">
+              <div class="output-name mono" id="out-filename">—</div>
+              <div class="output-sub mono" id="out-meta">—</div>
+            </div>
+            <button type="button" class="btn btn-primary" id="btn-download" disabled>
+              Download Protected APK
+            </button>
+          </div>
+
+          <div class="key-meta-box hidden" id="key-meta-box">
+            <div class="sub-header">
+              <h3>Key Metadata (Server Summary)</h3>
+              <span class="warn-chip">OBFUSCATION_ONLY</span>
+            </div>
+            <dl class="kv-list mono" id="key-meta-list"></dl>
+          </div>
+
+          <div class="sub-section">
+            <div class="sub-header">
+              <h3>Verification Checks</h3>
+              <span class="mono-meta" id="verify-checks-count">0</span>
+            </div>
+            <ul class="check-list" id="verify-checks-list"></ul>
+          </div>
+        </section>
+
+        <!-- Live Logs Console -->
+        <section class="panel logs-panel" id="logs-panel">
+          <div class="panel-header">
+            <h2>Live Processing Logs</h2>
+            <div class="header-actions">
+              <select id="log-filter" class="input-select input-select-xs mono" aria-label="Filter logs by level">
+                <option value="ALL">ALL</option>
+                <option value="INFO">INFO</option>
+                <option value="WARN">WARN</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-logs">Copy</button>
+            </div>
+          </div>
+          <div class="log-console mono" id="log-console" role="log" aria-live="polite">
+            <div class="log-empty">No logs yet. Upload an APK or compile a test sample to see live backend output.</div>
+          </div>
+        </section>
+
+        <!-- Session-Isolated Recent Jobs -->
+        <section class="panel" id="jobs-panel">
+          <div class="panel-header">
+            <h2>Session Jobs</h2>
+            <span class="mono-meta" id="jobs-count">0</span>
+          </div>
+          <div class="jobs-list" id="jobs-list">
+            <div class="log-empty">Jobs are isolated to your browser session and deleted automatically after expiration.</div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <span>APK Shield Studio — Transparent DEX Obfuscation &amp; Runtime Architecture</span>
+      <span class="mono">No fake security scores • Real Android SDK build &amp; verification pipeline</span>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

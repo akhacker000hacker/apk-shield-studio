@@ -1,0 +1,405 @@
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import zipfile
+from pathlib import Path
+from typing import Callable
+
+from ..config import (
+    DEFAULT_CHUNK_SIZE,
+    RUNTIME_APPLICATION_CLASS,
+    SHIELD_KEY_ASSET,
+    SHIELD_MANIFEST_ASSET,
+    discover_toolchain,
+)
+from ..crypto import RepeatingXorCipher
+from ..models import ApkInspectionReport, VerificationCheck, VerificationReport
+from ..security import sha256_file
+from .axml import parse_axml
+from .inspector import _run_aapt2_badging
+
+
+def verify_output_apk(
+    output_apk_path: Path,
+    original_inspection: ApkInspectionReport,
+    enable_dex_protection: bool,
+    apk_signed: bool,
+    signing_mode_used: str | None,
+    log: Callable[[str, str], None] | None = None,
+) -> VerificationReport:
+    """
+    Runs comprehensive static, cryptographic, structural, and signature checks against the
+    final APK. Explicitly marks checks that cannot be run in this environment as not_performed.
+    """
+    checks: list[VerificationCheck] = []
+    toolchain = discover_toolchain()
+    signature_schemes: list[str] = []
+    signer_sha256: str | None = None
+    signer_subject: str | None = None
+
+    if not output_apk_path.is_file():
+        return VerificationReport(
+            verified=False,
+            checks=[
+                VerificationCheck(
+                    name="Output file exists",
+                    status="fail",
+                    detail="Rebuilt APK file was not produced.",
+                )
+            ],
+        )
+
+    output_size = output_apk_path.stat().st_size
+    output_sha256 = sha256_file(output_apk_path)
+
+    # 1. ZIP structure & CRC check
+    try:
+        with zipfile.ZipFile(output_apk_path, "r") as zf:
+            bad = zf.testzip()
+            names = set(zf.namelist())
+        if bad is not None:
+            checks.append(
+                VerificationCheck(
+                    name="ZIP archive integrity",
+                    status="fail",
+                    detail=f"CRC mismatch on entry: {bad}",
+                )
+            )
+        else:
+            checks.append(
+                VerificationCheck(
+                    name="ZIP archive integrity",
+                    status="pass",
+                    detail=f"All {len(names)} archive entries passed CRC verification.",
+                )
+            )
+    except Exception as exc:
+        checks.append(
+            VerificationCheck(
+                name="ZIP archive integrity",
+                status="fail",
+                detail=str(exc),
+            )
+        )
+        names = set()
+
+    # 2. zipalign check
+    if toolchain.zipalign:
+        proc = subprocess.run(
+            [toolchain.zipalign, "-c", "-p", "4", str(output_apk_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode == 0:
+            checks.append(
+                VerificationCheck(
+                    name="ZIP alignment (4-byte / page)",
+                    status="pass",
+                    detail="zipalign -c -p 4 succeeded.",
+                )
+            )
+        else:
+            checks.append(
+                VerificationCheck(
+                    name="ZIP alignment (4-byte / page)",
+                    status="warning",
+                    detail="zipalign verification reported unaligned entries.",
+                )
+            )
+    else:
+        checks.append(
+            VerificationCheck(
+                name="ZIP alignment (4-byte / page)",
+                status="not_performed",
+                detail="zipalign tool not installed in this environment.",
+            )
+        )
+
+    # 3. Signature verification via apksigner
+    if apk_signed:
+        if toolchain.apksigner:
+            proc = subprocess.run(
+                [
+                    toolchain.apksigner,
+                    "verify",
+                    "--verbose",
+                    "--print-certs",
+                    str(output_apk_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            if proc.returncode == 0:
+                if "Verified using v1 scheme (JAR signing): true" in out:
+                    signature_schemes.append("v1")
+                if "Verified using v2 scheme (APK Signature Scheme v2): true" in out:
+                    signature_schemes.append("v2")
+                if "Verified using v3 scheme (APK Signature Scheme v3): true" in out:
+                    signature_schemes.append("v3")
+                dn_m = re.search(r"Signer #1 certificate DN:\s*(.+)", out)
+                if dn_m:
+                    signer_subject = dn_m.group(1).strip()
+                sha_m = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)", out)
+                if sha_m:
+                    signer_sha256 = sha_m.group(1).strip()
+                checks.append(
+                    VerificationCheck(
+                        name="APK signature verification",
+                        status="pass",
+                        detail=f"Verified via apksigner (schemes: {', '.join(signature_schemes) or 'unknown'}).",
+                    )
+                )
+            else:
+                checks.append(
+                    VerificationCheck(
+                        name="APK signature verification",
+                        status="fail",
+                        detail=f"apksigner verify failed: {out.strip()[:300]}",
+                    )
+                )
+        else:
+            checks.append(
+                VerificationCheck(
+                    name="APK signature verification",
+                    status="not_performed",
+                    detail="apksigner tool not available.",
+                )
+            )
+    else:
+        checks.append(
+            VerificationCheck(
+                name="APK signature verification",
+                status="warning",
+                detail="APK signing was disabled; output APK is UNSIGNED and cannot be installed directly on Android.",
+            )
+        )
+
+    # 4. Package metadata preservation check
+    try:
+        with zipfile.ZipFile(output_apk_path, "r") as zf:
+            manifest_data = zf.read("AndroidManifest.xml")
+        meta = parse_axml(manifest_data).extract_metadata()
+        pkg_match = (
+            original_inspection.package_name is None
+            or meta.get("package_name") == original_inspection.package_name
+        )
+        app_ok = (
+            not enable_dex_protection
+            or meta.get("application_class") == RUNTIME_APPLICATION_CLASS
+        )
+        if pkg_match and app_ok:
+            checks.append(
+                VerificationCheck(
+                    name="Manifest & package preservation",
+                    status="pass",
+                    detail=(
+                        f"package={meta.get('package_name')}, "
+                        f"application={meta.get('application_class') or '<default>'}"
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                VerificationCheck(
+                    name="Manifest & package preservation",
+                    status="fail",
+                    detail=(
+                        f"Unexpected manifest state: package={meta.get('package_name')} "
+                        f"(expected {original_inspection.package_name}), "
+                        f"application={meta.get('application_class')}"
+                    ),
+                )
+            )
+    except Exception as exc:
+        checks.append(
+            VerificationCheck(
+                name="Manifest & package preservation",
+                status="fail",
+                detail=f"Failed to re-parse output AndroidManifest.xml: {exc}",
+            )
+        )
+
+    # 5. aapt2 badging cross-check
+    if toolchain.aapt2:
+        badging = _run_aapt2_badging(output_apk_path)
+        if badging.get("package_name"):
+            checks.append(
+                VerificationCheck(
+                    name="aapt2 badging validation",
+                    status="pass",
+                    detail=(
+                        f"aapt2 parsed package='{badging.get('package_name')}', "
+                        f"version='{badging.get('version_name')}', "
+                        f"minSdk={badging.get('min_sdk')}, targetSdk={badging.get('target_sdk')}."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                VerificationCheck(
+                    name="aapt2 badging validation",
+                    status="fail",
+                    detail="aapt2 dump badging could not parse output APK.",
+                )
+            )
+    else:
+        checks.append(
+            VerificationCheck(
+                name="aapt2 badging validation",
+                status="not_performed",
+                detail="aapt2 tool not available.",
+            )
+        )
+
+    # 6. Encrypted payload round-trip integrity inside the final APK
+    if enable_dex_protection:
+        try:
+            cipher = RepeatingXorCipher()
+            with zipfile.ZipFile(output_apk_path, "r") as zf:
+                cfg = json.loads(zf.read(SHIELD_MANIFEST_ASSET).decode("utf-8"))
+                key = zf.read(SHIELD_KEY_ASSET)
+                if not key:
+                    raise ValueError("Bundled key.bin is empty.")
+                if len(key) != cfg.get("keyLength"):
+                    raise ValueError("Bundled key length does not match manifest.json.")
+
+                payloads = cfg.get("payloads", [])
+                if len(payloads) != original_inspection.total_dex_files:
+                    raise ValueError(
+                        f"Payload count mismatch: expected {original_inspection.total_dex_files}, got {len(payloads)}"
+                    )
+                for p in payloads:
+                    entry_name = f"assets/{p['assetPath']}"
+                    with zf.open(entry_name, "r") as enc_stream:
+                        ok, reason = cipher.verify_payload_integrity(
+                            enc_stream,
+                            key,
+                            expected_plain_size=int(p["plainSize"]),
+                            expected_enc_sha256=str(p["encryptedSha256"]),
+                            expected_plain_sha256=str(p["plainSha256"]),
+                            chunk_size=int(cfg.get("chunkSize", DEFAULT_CHUNK_SIZE)),
+                        )
+                    if not ok:
+                        raise ValueError(f"{p['originalName']}: {reason}")
+            checks.append(
+                VerificationCheck(
+                    name="Protected DEX payload integrity",
+                    status="pass",
+                    detail=f"All {len(payloads)} encrypted payload(s) decrypted cleanly with matching SHA-256 and DEX magic.",
+                )
+            )
+        except Exception as exc:
+            checks.append(
+                VerificationCheck(
+                    name="Protected DEX payload integrity",
+                    status="fail",
+                    detail=str(exc),
+                )
+            )
+
+        # 7. Stub classes.dex validation via dexdump
+        if toolchain.dexdump:
+            tmp_dex = output_apk_path.parent / "_verify_stub.dex"
+            try:
+                with zipfile.ZipFile(output_apk_path, "r") as zf:
+                    tmp_dex.write_bytes(zf.read("classes.dex"))
+                proc = subprocess.run(
+                    [toolchain.dexdump, "-f", str(tmp_dex)],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                if proc.returncode == 0 and "Lcom/apkshield/runtime/ShieldApplication;" in proc.stdout:
+                    checks.append(
+                        VerificationCheck(
+                            name="Runtime stub DEX validation",
+                            status="pass",
+                            detail="dexdump verified classes.dex contains com.apkshield.runtime.ShieldApplication.",
+                        )
+                    )
+                else:
+                    checks.append(
+                        VerificationCheck(
+                            name="Runtime stub DEX validation",
+                            status="fail",
+                            detail="dexdump did not find ShieldApplication in classes.dex.",
+                        )
+                    )
+            except Exception as exc:
+                checks.append(
+                    VerificationCheck(
+                        name="Runtime stub DEX validation",
+                        status="fail",
+                        detail=str(exc),
+                    )
+                )
+            finally:
+                tmp_dex.unlink(missing_ok=True)
+        else:
+            checks.append(
+                VerificationCheck(
+                    name="Runtime stub DEX validation",
+                    status="not_performed",
+                    detail="dexdump tool not available.",
+                )
+            )
+
+    # 8. Native library preservation check
+    if original_inspection.native_libraries:
+        missing_libs = [lib for lib in original_inspection.native_libraries if lib not in names]
+        if not missing_libs:
+            checks.append(
+                VerificationCheck(
+                    name="Native libraries preserved",
+                    status="pass",
+                    detail=f"All {len(original_inspection.native_libraries)} native .so file(s) preserved.",
+                )
+            )
+        else:
+            checks.append(
+                VerificationCheck(
+                    name="Native libraries preserved",
+                    status="fail",
+                    detail=f"Missing native libraries: {', '.join(missing_libs[:5])}",
+                )
+            )
+
+    # 9. Honest report of checks that CANNOT run without a live Android device/emulator
+    checks.append(
+        VerificationCheck(
+            name="Android device/emulator runtime test",
+            status="not_performed",
+            detail=(
+                "No Android emulator or physical device is connected to this server. "
+                "Install, startup, navigation, and logcat crash checks must be run on target Android devices."
+            ),
+        )
+    )
+
+    has_fail = any(c.status == "fail" for c in checks)
+    verified = not has_fail
+
+    if log:
+        for c in checks:
+            lvl = "INFO" if c.status == "pass" else ("WARN" if c.status in ("warning", "not_performed") else "ERROR")
+            log(lvl, f"[Verify] {c.name}: {c.status.upper()} — {c.detail}")
+
+    return VerificationReport(
+        verified=verified,
+        output_filename=output_apk_path.name,
+        output_size=output_size,
+        output_sha256=output_sha256,
+        signature_schemes=signature_schemes,
+        signer_sha256=signer_sha256,
+        signer_subject=signer_subject,
+        signing_mode_used=signing_mode_used,
+        checks=checks,
+    )

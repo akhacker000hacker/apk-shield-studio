@@ -1,0 +1,714 @@
+(() => {
+  "use strict";
+
+  const STAGES = [
+    "uploading",
+    "inspecting",
+    "extracting",
+    "encrypting",
+    "generating_runtime",
+    "rebuilding",
+    "signing",
+    "verifying",
+    "completed",
+  ];
+
+  const state = {
+    currentJob: null,
+    logs: [],
+    eventSource: null,
+    pollTimer: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function fmtBytes(bytes) {
+    if (bytes == null || Number.isNaN(bytes)) return "—";
+    if (bytes === 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB"];
+    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    const val = bytes / Math.pow(1024, i);
+    return `${val < 10 && i > 0 ? val.toFixed(2) : val.toFixed(1)} ${units[i]}`;
+  }
+
+  function fmtTime(isoStr) {
+    if (!isoStr) return "--:--:--";
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return isoStr.slice(11, 19);
+    return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
+  function showError(elId, msg) {
+    const el = $(elId);
+    if (!msg) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  function stopLiveStream() {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  async function apiJson(url, options = {}) {
+    const res = await fetch(url, { credentials: "same-origin", ...options });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    if (!res.ok) {
+      const detail = (data && (data.detail || data.message)) || `HTTP ${res.status}`;
+      throw new Error(detail);
+    }
+    return data;
+  }
+
+  async function loadHealth() {
+    try {
+      const data = await apiJson("/api/health");
+      const tc = data.toolchain || {};
+      const tools = tc.tools || {};
+      const required = ["aapt2", "zipalign", "apksigner", "keytool", "d8"];
+      const missing = required.filter((k) => !tools[k]);
+      const dot = $("toolchain-dot");
+      const label = $("toolchain-label");
+
+      if (missing.length === 0 && tc.runtime_stub_ready) {
+        dot.className = "status-dot ready";
+        label.textContent = `SDK Ready • Stub ${(tc.runtime_stub_size / 1024).toFixed(1)} KB`;
+      } else {
+        dot.className = "status-dot warn";
+        label.textContent = missing.length ? `Missing: ${missing.join(", ")}` : "Runtime stub missing";
+      }
+
+      if (data.limits) {
+        $("max-size-label").textContent = `Max ${data.limits.max_upload_mb} MB`;
+        $("retention-label").textContent = `${data.limits.retention_minutes}`;
+      }
+    } catch (err) {
+      $("toolchain-dot").className = "status-dot warn";
+      $("toolchain-label").textContent = "Backend unreachable";
+    }
+  }
+
+  async function loadJobsList() {
+    try {
+      const jobs = await apiJson("/api/jobs");
+      $("jobs-count").textContent = `${jobs.length}`;
+      const list = $("jobs-list");
+      list.innerHTML = "";
+      if (jobs.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "log-empty";
+        empty.textContent = "Jobs are isolated to your browser session and deleted automatically after expiration.";
+        list.appendChild(empty);
+        return;
+      }
+
+      for (const job of jobs) {
+        const row = document.createElement("div");
+        row.className = `job-row${state.currentJob && state.currentJob.job_id === job.job_id ? " selected" : ""}`;
+        row.addEventListener("click", () => selectJob(job.job_id));
+
+        const info = document.createElement("div");
+        info.className = "job-row-info";
+        const name = document.createElement("div");
+        name.className = "job-row-name";
+        name.textContent = job.original_filename;
+        const sub = document.createElement("div");
+        sub.className = "job-row-sub";
+        sub.textContent = `${job.inspection?.package_name || "unknown"} • ${fmtTime(job.updated_at)}`;
+        info.append(name, sub);
+
+        const badge = document.createElement("span");
+        badge.className = `status-badge status-${job.status}`;
+        badge.textContent = job.status;
+
+        row.append(info, badge);
+        list.appendChild(row);
+      }
+    } catch {
+      // Ignore silent refresh error.
+    }
+  }
+
+  function renderInspection(job) {
+    const ins = job.inspection;
+    const panel = $("inspection-panel");
+    if (!ins) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    $("inspection-source").textContent = ins.inspection_source || "zip+axml";
+    $("apk-package-name").textContent = ins.package_name || "(package unknown)";
+    $("apk-filename").textContent = ins.filename;
+    $("apk-sha-short").textContent = `SHA-256: ${ins.file_sha256.slice(0, 14)}…`;
+    $("apk-sha-short").title = `Input APK SHA-256: ${ins.file_sha256}`;
+
+    $("meta-file-size").textContent = fmtBytes(ins.file_size);
+    $("meta-version").textContent =
+      ins.version_name || ins.version_code
+        ? `${ins.version_name || "?"} (${ins.version_code || "?"})`
+        : "—";
+    $("meta-sdk").textContent =
+      ins.min_sdk != null || ins.target_sdk != null
+        ? `min ${ins.min_sdk ?? "?"} / target ${ins.target_sdk ?? "?"}`
+        : "—";
+    $("meta-dex-count").textContent = `${ins.total_dex_files}`;
+    $("meta-dex-size").textContent = fmtBytes(ins.total_dex_size);
+    $("meta-abis").textContent = ins.native_abis?.length ? ins.native_abis.join(", ") : "None";
+    $("meta-app-class").textContent = ins.resolved_application_class || ins.application_class || "<default Application>";
+    $("meta-res-assets").textContent = `${ins.res_count} res / ${ins.asset_count} assets`;
+
+    // Render DEX table dynamically for any count of classes*.dex.
+    const tbody = $("dex-table-body");
+    tbody.innerHTML = "";
+    for (const dex of ins.dex_files || []) {
+      const tr = document.createElement("tr");
+      const cells = [
+        { text: `${dex.index + 1}` },
+        { text: dex.name, cls: "dex-name" },
+        { text: fmtBytes(dex.size) },
+        { text: dex.magic, title: dex.valid_header ? "Valid DEX magic" : "Invalid header" },
+        { text: `${dex.sha256.slice(0, 12)}…`, title: dex.sha256 },
+      ];
+      for (const c of cells) {
+        const td = document.createElement("td");
+        td.textContent = c.text;
+        if (c.cls) td.className = c.cls;
+        if (c.title) td.title = c.title;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+
+    // Compatibility warnings.
+    const warnings = ins.warnings || [];
+    $("warnings-count").textContent = `${warnings.length}`;
+    const wList = $("warning-list");
+    wList.innerHTML = "";
+    for (const w of warnings) {
+      const li = document.createElement("li");
+      li.className = `warning-item ${w.level}`;
+      const pill = document.createElement("span");
+      pill.className = `pill pill-${w.level}`;
+      pill.textContent = w.level;
+      const body = document.createElement("div");
+      body.className = "item-body";
+      const t = document.createElement("div");
+      t.className = "item-title";
+      t.textContent = w.title;
+      const d = document.createElement("div");
+      d.className = "item-detail";
+      d.textContent = w.detail;
+      body.append(t, d);
+      li.append(pill, body);
+      wList.appendChild(li);
+    }
+  }
+
+  function renderProgress(job) {
+    const badge = $("job-status-badge");
+    const pct = job ? job.progress_percent : 0;
+    const status = job ? job.status : "idle";
+
+    badge.className = `status-badge status-${status}`;
+    badge.textContent = status;
+
+    $("progress-pct").textContent = `${pct}%`;
+    $("progress-fill").style.width = `${pct}%`;
+    $("progress-bar-track").setAttribute("aria-valuenow", String(pct));
+
+    if (!job) {
+      $("progress-stage-text").textContent = "Upload an APK to begin";
+    } else if (job.status === "failed") {
+      $("progress-stage-text").textContent = `Failed: ${job.error_message || "Unknown error"}`;
+    } else {
+      $("progress-stage-text").textContent = job.stage_label || job.stage;
+    }
+
+    const activeIdx = job ? STAGES.indexOf(job.stage) : -1;
+    const items = document.querySelectorAll("#pipeline-stepper li");
+    items.forEach((li) => {
+      const stageId = li.getAttribute("data-stage");
+      const idx = STAGES.indexOf(stageId);
+      li.className = "";
+      if (!job) return;
+      if (job.status === "completed") {
+        li.classList.add("done");
+      } else if (job.status === "failed") {
+        if (idx < activeIdx) li.classList.add("done");
+        else if (idx === activeIdx) li.classList.add("failed");
+      } else if (job.status === "inspected") {
+        if (idx <= 1) li.classList.add("done");
+      } else {
+        if (idx < activeIdx) li.classList.add("done");
+        else if (idx === activeIdx) li.classList.add("active");
+      }
+    });
+
+    const canStart =
+      job &&
+      job.inspection &&
+      job.inspection.has_manifest &&
+      job.inspection.total_dex_files > 0 &&
+      !job.inspection.is_split_apk &&
+      job.status !== "queued" &&
+      job.status !== "processing";
+    $("btn-start-process").disabled = !canStart;
+    if (job && (job.status === "queued" || job.status === "processing")) {
+      $("btn-start-process").textContent = "Processing...";
+    } else if (job && job.status === "completed") {
+      $("btn-start-process").textContent = "Rebuild Protected APK";
+    } else {
+      $("btn-start-process").textContent = "Build Protected APK";
+    }
+  }
+
+  function renderOutput(job) {
+    const panel = $("output-panel");
+    if (!job || (!job.verification && !job.key_metadata)) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+
+    const v = job.verification;
+    const vBadge = $("verify-badge");
+    if (v) {
+      vBadge.textContent = v.verified ? "VERIFIED" : "FAILED";
+      vBadge.className = `status-badge ${v.verified ? "status-pass" : "status-fail"}`;
+      $("out-filename").textContent = v.output_filename || "Output unavailable";
+      const schemes = v.signature_schemes?.length ? ` • Schemes: ${v.signature_schemes.join("+")}` : "";
+      $("out-meta").textContent =
+        v.output_size != null
+          ? `${fmtBytes(v.output_size)}${schemes} • SHA-256: ${(v.output_sha256 || "").slice(0, 14)}…`
+          : "Verification did not produce a valid file.";
+    } else {
+      vBadge.textContent = "PENDING";
+      vBadge.className = "status-badge";
+    }
+
+    const dlBtn = $("btn-download");
+    dlBtn.disabled = !job.download_ready;
+    dlBtn.dataset.url = job.download_url || "";
+
+    // Key metadata summary (no raw passwords or sensitive user secrets).
+    const kmBox = $("key-meta-box");
+    const kmList = $("key-meta-list");
+    if (job.key_metadata) {
+      kmBox.classList.remove("hidden");
+      kmList.innerHTML = "";
+      const entries = [
+        ["Algorithm", job.key_metadata.algorithm],
+        ["Classification", job.key_metadata.security_classification],
+        ["Key Length", `${job.key_metadata.key_length} bytes (unique=${job.key_metadata.unique_per_build})`],
+        ["Key SHA-256", job.key_metadata.key_sha256],
+        ["Payloads", `${job.key_metadata.payload_count} DEX payload(s) @ ${fmtBytes(job.key_metadata.chunk_size)} chunks`],
+      ];
+      for (const [k, val] of entries) {
+        const dt = document.createElement("dt");
+        dt.textContent = k;
+        const dd = document.createElement("dd");
+        dd.textContent = val;
+        kmList.append(dt, dd);
+      }
+    } else {
+      kmBox.classList.add("hidden");
+    }
+
+    // Verification checks
+    const checks = v?.checks || [];
+    $("verify-checks-count").textContent = `${checks.length}`;
+    const list = $("verify-checks-list");
+    list.innerHTML = "";
+    for (const c of checks) {
+      const li = document.createElement("li");
+      li.className = `check-item ${c.status}`;
+      const pill = document.createElement("span");
+      pill.className = `pill pill-${c.status}`;
+      pill.textContent = c.status.replace("_", " ");
+      const body = document.createElement("div");
+      body.className = "item-body";
+      const t = document.createElement("div");
+      t.className = "item-title";
+      t.textContent = c.name;
+      const d = document.createElement("div");
+      d.className = "item-detail";
+      d.textContent = c.detail;
+      body.append(t, d);
+      li.append(pill, body);
+      list.appendChild(li);
+    }
+  }
+
+  function renderLogs() {
+    const consoleEl = $("log-console");
+    const filter = $("log-filter").value;
+    const filtered = state.logs.filter((l) => filter === "ALL" || l.level === filter);
+    consoleEl.innerHTML = "";
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "log-empty";
+      empty.textContent = state.logs.length
+        ? `No log entries match level ${filter}.`
+        : "No logs yet. Upload an APK or compile a test sample to see live backend output.";
+      consoleEl.appendChild(empty);
+      return;
+    }
+
+    for (const entry of filtered) {
+      const line = document.createElement("div");
+      line.className = "log-line";
+
+      const t = document.createElement("span");
+      t.className = "log-time";
+      t.textContent = fmtTime(entry.timestamp);
+
+      const lvl = document.createElement("span");
+      lvl.className = `log-lvl ${entry.level}`;
+      lvl.textContent = entry.level;
+
+      const stage = document.createElement("span");
+      stage.className = "log-stage";
+      stage.textContent = entry.stage;
+
+      const msg = document.createElement("span");
+      msg.className = "log-msg";
+      msg.textContent = entry.message;
+
+      line.append(t, lvl, stage, msg);
+      consoleEl.appendChild(line);
+    }
+    consoleEl.scrollTop = consoleEl.scrollHeight;
+  }
+
+  function applyJob(job) {
+    state.currentJob = job;
+    renderInspection(job);
+    renderProgress(job);
+    renderOutput(job);
+  }
+
+  function subscribeJobEvents(jobId) {
+    stopLiveStream();
+    if (typeof EventSource === "undefined") {
+      startPollingFallback(jobId);
+      return;
+    }
+    const es = new EventSource(`/api/jobs/${jobId}/events`, { withCredentials: true });
+    state.eventSource = es;
+
+    es.addEventListener("update", (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data.job) applyJob(data.job);
+        if (Array.isArray(data.logs) && data.logs.length) {
+          state.logs.push(...data.logs);
+          renderLogs();
+        }
+      } catch {
+        // Ignore parse glitches.
+      }
+    });
+
+    es.addEventListener("done", () => {
+      stopLiveStream();
+      loadJobsList();
+    });
+
+    es.onerror = () => {
+      stopLiveStream();
+      if (state.currentJob && (state.currentJob.status === "queued" || state.currentJob.status === "processing")) {
+        startPollingFallback(jobId);
+      }
+    };
+  }
+
+  function startPollingFallback(jobId) {
+    stopLiveStream();
+    state.pollTimer = setInterval(async () => {
+      try {
+        const [job, logResp] = await Promise.all([
+          apiJson(`/api/jobs/${jobId}`),
+          apiJson(`/api/jobs/${jobId}/logs?offset=${state.logs.length}`),
+        ]);
+        applyJob(job);
+        if (logResp.logs?.length) {
+          state.logs.push(...logResp.logs);
+          renderLogs();
+        }
+        if (job.status === "completed" || job.status === "failed") {
+          stopLiveStream();
+          loadJobsList();
+        }
+      } catch {
+        stopLiveStream();
+      }
+    }, 600);
+  }
+
+  async function selectJob(jobId) {
+    stopLiveStream();
+    showError("upload-error", "");
+    showError("process-error", "");
+    try {
+      const [job, logResp] = await Promise.all([
+        apiJson(`/api/jobs/${jobId}`),
+        apiJson(`/api/jobs/${jobId}/logs?offset=0`),
+      ]);
+      state.logs = logResp.logs || [];
+      applyJob(job);
+      renderLogs();
+      loadJobsList();
+      if (job.status === "queued" || job.status === "processing") {
+        subscribeJobEvents(jobId);
+      }
+    } catch (err) {
+      showError("upload-error", err.message);
+    }
+  }
+
+  async function handleApkUpload(file) {
+    if (!file) return;
+    showError("upload-error", "");
+    showError("process-error", "");
+    stopLiveStream();
+    state.logs = [];
+    renderLogs();
+
+    if (!file.name.toLowerCase().endsWith(".apk")) {
+      showError("upload-error", "Please select a valid .apk file.");
+      return;
+    }
+
+    $("progress-stage-text").textContent = "Uploading APK...";
+    $("progress-pct").textContent = "10%";
+    $("progress-fill").style.width = "10%";
+
+    const form = new FormData();
+    form.append("file", file);
+
+    try {
+      const job = await apiJson("/api/upload", { method: "POST", body: form });
+      const logResp = await apiJson(`/api/jobs/${job.job_id}/logs?offset=0`);
+      state.logs = logResp.logs || [];
+      applyJob(job);
+      renderLogs();
+      loadJobsList();
+    } catch (err) {
+      renderProgress(null);
+      showError("upload-error", err.message);
+    }
+  }
+
+  async function handleSample(sampleType, btn) {
+    showError("upload-error", "");
+    showError("process-error", "");
+    stopLiveStream();
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Building…";
+    try {
+      const job = await apiJson(`/api/samples/${encodeURIComponent(sampleType)}`, { method: "POST" });
+      const logResp = await apiJson(`/api/jobs/${job.job_id}/logs?offset=0`);
+      state.logs = logResp.logs || [];
+      applyJob(job);
+      renderLogs();
+      loadJobsList();
+    } catch (err) {
+      showError("upload-error", err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+
+  async function handleStartProcess() {
+    if (!state.currentJob) return;
+    showError("process-error", "");
+
+    const enableDex = $("opt-enable-dex").checked && $("opt-xor-enabled").checked;
+    const apkSigning = $("opt-signing").checked;
+    const signingMode = $("mode-custom").checked ? "custom_keystore" : "test_keystore";
+    const ackWarning = $("opt-ack-signing").checked;
+
+    if (apkSigning && !ackWarning) {
+      showError(
+        "process-error",
+        "Please acknowledge the APK signing identity warning before building."
+      );
+      return;
+    }
+
+    const settings = {
+      enable_dex_protection: enableDex,
+      algorithm: "xor-repeating-v1",
+      key_length: parseInt($("opt-key-length").value, 10) || 32,
+      unique_key_per_build: $("opt-unique-key").checked,
+      runtime_integrity_verification: $("opt-integrity").checked,
+      apk_signing: apkSigning,
+      signing_mode: signingMode,
+      debug_logging: $("opt-debug-logs").checked,
+      output_verification: $("opt-verify-output").checked,
+      acknowledge_signing_warning: ackWarning,
+      keystore_alias: $("ks-alias").value.trim() || null,
+      keystore_password: $("ks-store-pass").value || null,
+      key_password: $("ks-key-pass").value || null,
+    };
+
+    const form = new FormData();
+    form.append("settings_json", JSON.stringify(settings));
+
+    if (apkSigning && signingMode === "custom_keystore") {
+      const ksInput = $("ks-file");
+      if (!ksInput.files || ksInput.files.length === 0) {
+        showError("process-error", "Please select a keystore file for custom keystore signing.");
+        return;
+      }
+      if (!settings.keystore_alias || !settings.keystore_password) {
+        showError("process-error", "Keystore alias and store password are required.");
+        return;
+      }
+      form.append("keystore_file", ksInput.files[0]);
+    }
+
+    try {
+      state.logs = [];
+      renderLogs();
+      $("btn-start-process").disabled = true;
+      const job = await apiJson(`/api/jobs/${state.currentJob.job_id}/process`, {
+        method: "POST",
+        body: form,
+      });
+      // Wipe password inputs immediately after submission.
+      $("ks-store-pass").value = "";
+      $("ks-key-pass").value = "";
+      applyJob(job);
+      subscribeJobEvents(job.job_id);
+      loadJobsList();
+    } catch (err) {
+      $("btn-start-process").disabled = false;
+      showError("process-error", err.message);
+    }
+  }
+
+  function wireUi() {
+    const dropzone = $("dropzone");
+    const fileInput = $("apk-file-input");
+
+    $("btn-upload-trigger").addEventListener("click", (e) => {
+      e.stopPropagation();
+      fileInput.click();
+    });
+    dropzone.addEventListener("click", () => fileInput.click());
+    dropzone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        fileInput.click();
+      }
+    });
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files && fileInput.files[0]) {
+        handleApkUpload(fileInput.files[0]);
+        fileInput.value = "";
+      }
+    });
+
+    ["dragenter", "dragover"].forEach((evt) => {
+      dropzone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.add("dragover");
+      });
+    });
+    ["dragleave", "drop"].forEach((evt) => {
+      dropzone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.remove("dragover");
+      });
+    });
+    dropzone.addEventListener("drop", (e) => {
+      const f = e.dataTransfer?.files?.[0];
+      if (f) handleApkUpload(f);
+    });
+
+    document.querySelectorAll("#sample-buttons button[data-sample]").forEach((btn) => {
+      btn.addEventListener("click", () => handleSample(btn.dataset.sample, btn));
+    });
+
+    $("btn-toggle-dex").addEventListener("click", () => {
+      const wrap = $("dex-table-wrap");
+      const hidden = wrap.classList.toggle("hidden");
+      $("btn-toggle-dex").textContent = hidden ? "Expand" : "Collapse";
+    });
+
+    $("btn-clear-job").addEventListener("click", () => {
+      stopLiveStream();
+      state.currentJob = null;
+      state.logs = [];
+      $("inspection-panel").classList.add("hidden");
+      $("output-panel").classList.add("hidden");
+      showError("upload-error", "");
+      showError("process-error", "");
+      renderProgress(null);
+      renderLogs();
+      loadJobsList();
+    });
+
+    const syncSettingsVisibility = () => {
+      const dexOn = $("opt-enable-dex").checked && $("opt-xor-enabled").checked;
+      $("key-length-row").classList.toggle("hidden", !dexOn);
+      const signOn = $("opt-signing").checked;
+      $("signing-box").classList.toggle("hidden", !signOn);
+      $("custom-ks-fields").classList.toggle("hidden", !$("mode-custom").checked);
+    };
+    ["opt-enable-dex", "opt-xor-enabled", "opt-signing", "mode-test", "mode-custom"].forEach((id) => {
+      $(id).addEventListener("change", syncSettingsVisibility);
+    });
+    syncSettingsVisibility();
+
+    $("btn-start-process").addEventListener("click", handleStartProcess);
+
+    $("btn-download").addEventListener("click", () => {
+      const url = $("btn-download").dataset.url;
+      if (!url) return;
+      window.location.href = url;
+    });
+
+    $("log-filter").addEventListener("change", renderLogs);
+    $("btn-copy-logs").addEventListener("click", async () => {
+      const text = state.logs
+        .map((l) => `${l.timestamp} [${l.level}] [${l.stage}] ${l.message}`)
+        .join("\n");
+      try {
+        await navigator.clipboard.writeText(text);
+        const btn = $("btn-copy-logs");
+        btn.textContent = "Copied";
+        setTimeout(() => (btn.textContent = "Copy"), 1500);
+      } catch {
+        // Clipboard permission unavailable.
+      }
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    wireUi();
+    loadHealth();
+    loadJobsList();
+  });
+})();
