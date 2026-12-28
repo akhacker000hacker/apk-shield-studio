@@ -17,20 +17,17 @@ import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
- * Integrates decrypted DEX payloads into the application's ART ClassLoader.
+ * Integrates AES-256-GCM decrypted DEX payloads into the application's ART ClassLoader.
  *
  * Strategy:
- * - API 27+ (Android 8.1+): InMemoryDexClassLoader(ByteBuffer[], ClassLoader)
- * - API 26  (Android 8.0):  InMemoryDexClassLoader for single-DEX; read-only DexClassLoader for multidex
- * - API 21-25 (Android 5.0-7.1): streaming decrypt to private dir, mark read-only, load via DexClassLoader
- * - API < 21: explicit UnsupportedOperationException
- *
- * Compatibility note: Merging dexElements via BaseDexClassLoader.pathList reflection follows
- * the established AndroidX MultiDex pattern for ART, but relies on internal runtime fields
- * that may be restricted on future Android versions or hardened OEM builds.
+ * - API 27+ (Android 8.1+): InMemoryDexClassLoader(ByteBuffer[], ClassLoader) — DEX never touches disk!
+ * - API 26  (Android 8.0):  InMemoryDexClassLoader for single-DEX; read-only DexClassLoader for multidex.
+ * - API 21-25 (Android 5.0-7.1): streaming AES-GCM decrypt to private read-only dir, load via DexClassLoader.
+ * - API < 21: explicit UnsupportedOperationException.
  */
 public final class DexLoaderBridge {
     private DexLoaderBridge() {}
@@ -38,7 +35,7 @@ public final class DexLoaderBridge {
     public static void loadAndAttachPayloads(
             Context context,
             ShieldConfig config,
-            byte[] key) throws Exception {
+            byte[] masterKey) throws Exception {
         int sdk = Build.VERSION.SDK_INT;
         if (sdk < Build.VERSION_CODES.LOLLIPOP) {
             throw new UnsupportedOperationException(
@@ -52,14 +49,14 @@ public final class DexLoaderBridge {
         }
 
         List<ShieldConfig.PayloadEntry> payloads = config.payloads;
-        ShieldLogger.i("Loading " + payloads.size() + " protected DEX payload(s) on API " + sdk);
+        ShieldLogger.i("Loading " + payloads.size() + " AES-256-GCM DEX payload(s) on API " + sdk);
 
         if (sdk >= Build.VERSION_CODES.O_MR1) {
-            loadInMemoryMulti(context, appLoader, config, key);
+            loadInMemoryMulti(context, appLoader, config, masterKey);
         } else if (sdk == Build.VERSION_CODES.O && payloads.size() == 1) {
-            loadInMemorySingle(context, appLoader, config, key, payloads.get(0));
+            loadInMemorySingle(context, appLoader, config, masterKey, payloads.get(0));
         } else {
-            loadFromReadOnlyDisk(context, appLoader, config, key);
+            loadFromReadOnlyDisk(context, appLoader, config, masterKey);
         }
     }
 
@@ -67,20 +64,19 @@ public final class DexLoaderBridge {
             Context context,
             ClassLoader appLoader,
             ShieldConfig config,
-            byte[] key) throws Exception {
+            byte[] masterKey) throws Exception {
         List<ShieldConfig.PayloadEntry> payloads = config.payloads;
         ByteBuffer[] buffers = new ByteBuffer[payloads.size()];
 
         for (int i = 0; i < payloads.size(); i++) {
             ShieldConfig.PayloadEntry entry = payloads.get(i);
-            byte[] plainDex = decryptAssetToMemory(context, entry, key, config);
+            byte[] plainDex = decryptAssetToMemory(context, entry, masterKey, config);
             ByteBuffer buffer = ByteBuffer.allocateDirect(plainDex.length);
             buffer.put(plainDex);
             buffer.flip();
             buffers[i] = buffer;
-            // Clear temporary heap copy promptly to reduce peak memory footprint.
-            java.util.Arrays.fill(plainDex, (byte) 0);
-            ShieldLogger.d("Decrypted payload #" + entry.index + " (" + entry.originalName + ") into direct buffer.");
+            Arrays.fill(plainDex, (byte) 0);
+            ShieldLogger.d("Decrypted payload #" + entry.index + " into direct in-memory buffer.");
         }
 
         ClassLoader loader;
@@ -101,24 +97,24 @@ public final class DexLoaderBridge {
             Context context,
             ClassLoader appLoader,
             ShieldConfig config,
-            byte[] key,
+            byte[] masterKey,
             ShieldConfig.PayloadEntry entry) throws Exception {
-        byte[] plainDex = decryptAssetToMemory(context, entry, key, config);
+        byte[] plainDex = decryptAssetToMemory(context, entry, masterKey, config);
         ByteBuffer buffer = ByteBuffer.allocateDirect(plainDex.length);
         buffer.put(plainDex);
         buffer.flip();
-        java.util.Arrays.fill(plainDex, (byte) 0);
+        Arrays.fill(plainDex, (byte) 0);
 
         InMemoryDexClassLoader loader = new InMemoryDexClassLoader(buffer, appLoader.getParent());
         mergeDexElements((BaseDexClassLoader) appLoader, loader);
-        ShieldLogger.i("Merged single in-memory DEX payload (" + entry.originalName + ").");
+        ShieldLogger.i("Merged single in-memory DEX payload.");
     }
 
     private static void loadFromReadOnlyDisk(
             Context context,
             ClassLoader appLoader,
             ShieldConfig config,
-            byte[] key) throws Exception {
+            byte[] masterKey) throws Exception {
         File dexDir = context.getDir("shield_dex", Context.MODE_PRIVATE);
         File optDir = new File(context.getCodeCacheDir(), "shield_oat");
         if (!optDir.exists() && !optDir.mkdirs()) {
@@ -129,7 +125,7 @@ public final class DexLoaderBridge {
         StringBuilder dexPathBuilder = new StringBuilder();
 
         for (ShieldConfig.PayloadEntry entry : config.payloads) {
-            File target = new File(dexDir, "payload_" + entry.index + "_" + entry.plainSha256.substring(0, 8) + ".dex");
+            File target = new File(dexDir, "p_" + entry.index + "_" + entry.plainSha256.substring(0, 8) + ".dex");
             boolean needsWrite = !target.exists() || target.length() != entry.plainSize;
 
             if (needsWrite) {
@@ -139,21 +135,21 @@ public final class DexLoaderBridge {
                 }
                 try (InputStream in = new BufferedInputStream(context.getAssets().open(entry.assetPath), config.chunkSize);
                      BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(tmp), config.chunkSize)) {
-                    XorStreamDecoder.DecodeResult result = XorStreamDecoder.decodeStream(in, out, key, config.chunkSize);
-                    XorStreamDecoder.verifyResult(
+                    AesGcmStreamDecoder.DecodeResult result = AesGcmStreamDecoder.decodeStream(
+                            in, out, masterKey, entry.keyId);
+                    AesGcmStreamDecoder.verifyResult(
                             result,
                             entry.plainSize,
                             entry.encryptedSha256,
                             entry.plainSha256,
                             config.integrityVerification,
+                            true,
                             entry.originalName);
                 } catch (Exception e) {
-                    // Never leave partial or corrupted DEX files behind.
                     //noinspection ResultOfMethodCallIgnored
                     tmp.delete();
                     throw e;
                 }
-                // Required by Android 14+ (API 34+) W^X dynamic code loading policy.
                 if (!tmp.setReadOnly()) {
                     ShieldLogger.w("Unable to set read-only flag on temp DEX: " + tmp.getName());
                 }
@@ -177,7 +173,6 @@ public final class DexLoaderBridge {
                 dexPathBuilder.append(File.pathSeparator);
             }
             dexPathBuilder.append(target.getAbsolutePath());
-            ShieldLogger.d("Prepared disk-backed DEX payload #" + entry.index + ": " + entry.originalName);
         }
 
         DexClassLoader loader = new DexClassLoader(
@@ -192,28 +187,25 @@ public final class DexLoaderBridge {
     private static byte[] decryptAssetToMemory(
             Context context,
             ShieldConfig.PayloadEntry entry,
-            byte[] key,
+            byte[] masterKey,
             ShieldConfig config) throws IOException {
         if (entry.plainSize > Integer.MAX_VALUE - 64) {
             throw new IOException("DEX payload too large for in-memory ByteBuffer: " + entry.originalName);
         }
         try (InputStream in = new BufferedInputStream(context.getAssets().open(entry.assetPath), config.chunkSize)) {
-            return XorStreamDecoder.decodeToBytes(
+            return AesGcmStreamDecoder.decodeToBytes(
                     in,
-                    key,
-                    config.chunkSize,
+                    masterKey,
+                    entry.keyId,
                     (int) entry.plainSize,
                     entry.encryptedSha256,
                     entry.plainSha256,
                     config.integrityVerification,
+                    true,
                     entry.originalName);
         }
     }
 
-    /**
-     * Prepends decrypted dexElements onto the host BaseDexClassLoader's pathList so original
-     * application classes are resolved first, while preserving the stub runtime classes.
-     */
     private static void mergeDexElements(
             BaseDexClassLoader hostLoader,
             BaseDexClassLoader decryptedLoader) throws Exception {
@@ -247,7 +239,6 @@ public final class DexLoaderBridge {
                 field.setAccessible(true);
                 return field;
             } catch (NoSuchFieldException ignored) {
-                // Walk superclass hierarchy.
             }
         }
         throw new NoSuchFieldException("Field " + fieldName + " not found in " + clazz.getName());

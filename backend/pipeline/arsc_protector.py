@@ -13,7 +13,7 @@ from ..config import (
     SHIELD_ARSC_META_ASSET,
     SHIELD_ARSC_STRINGS_ASSET,
 )
-from ..crypto import PayloadRecord, XorEncryptionEngine
+from ..crypto import AesGcmEncryptionEngine, PayloadRecord
 from .arsc import analyze_arsc, obfuscate_arsc_bytes
 from .axml import parse_axml
 from .inspector import DEX_NAME_RE
@@ -198,14 +198,14 @@ def protect_arsc(
             json.dumps({"schemaVersion": 1, "strings": eligible_strings}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        engine = XorEncryptionEngine(default_chunk_size=DEFAULT_CHUNK_SIZE)
-        gen_key = engine.generate_build_key(key_length=key_length, prefix="arsc-str")
+        engine = AesGcmEncryptionEngine(default_chunk_size=DEFAULT_CHUNK_SIZE)
+        gen_key = engine.generate_build_key(prefix="arsc-gcm")
         string_key_id = gen_key.key_id
         string_key_path = server_keys_dir / "arsc_strings.key"
         string_key_path.write_bytes(gen_key.key_bytes)
         string_key_path.chmod(0o600)
 
-        string_payload_path = work_dir / "arsc_strings.xor"
+        string_payload_path = work_dir / "arsc_strings.gcm"
         string_record = engine.encrypt_file(
             strings_json_path,
             string_payload_path,
@@ -224,7 +224,7 @@ def protect_arsc(
         if log:
             log(
                 "INFO",
-                f"Protected {strings_transformed} eligible string value(s) into companion payload "
+                f"AES-256-GCM protected {strings_transformed} eligible string value(s) into companion payload "
                 f"{SHIELD_ARSC_STRINGS_ASSET} (key_id={string_key_id}). Live ARSC strings remain readable "
                 "for Android getString()/XML compatibility.",
             )

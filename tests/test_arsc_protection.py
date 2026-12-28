@@ -389,7 +389,7 @@ class TestArscProtectionUnitAndE2E(unittest.TestCase):
                     "arsc_string_obfuscation": str_on,
                     "arsc_metadata_obfuscation": meta_on,
                     "arsc_full_safe": full_on,
-                    "algorithm": "xor-repeating-v1",
+                    "algorithm": "aes-256-gcm-chunked-v1",
                     "key_length": 32,
                     "unique_key_per_build": True,
                     "runtime_integrity_verification": True,
@@ -444,7 +444,7 @@ class TestArscProtectionUnitAndE2E(unittest.TestCase):
                         self.assertIn("lib/arm64-v8a/libcore.so", zf.namelist())
                         self.assertIn("lib/armeabi-v7a/libcore.so", zf.namelist())
                         if str_on or full_on:
-                            self.assertIn("assets/shield/arsc_strings.xor", zf.namelist())
+                            self.assertIn("assets/shield/arsc_strings.gcm", zf.namelist())
                         if name_on or full_on:
                             re_arsc = parse_arsc(zf.read("resources.arsc"))
                             self.assertIn("dyn_lookup_target", re_arsc.packages[0].key_strings.strings)

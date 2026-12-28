@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import io
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from backend.config import RUNTIME_DEX_PATH, discover_toolchain
-from backend.crypto import RepeatingXorCipher
+from backend.config import discover_toolchain
+from backend.crypto import AesGcmDexCipher, AesGcmEncryptionEngine
+from backend.sample_builder import build_sample_apk
 
 RUNTIME_JAVA_SRC = (
     Path(__file__).resolve().parent.parent
@@ -21,43 +19,51 @@ RUNTIME_JAVA_SRC = (
     / "com"
     / "apkshield"
     / "runtime"
-    / "XorStreamDecoder.java"
+    / "AesGcmStreamDecoder.java"
 )
 
 
-class TestJavaRuntimeXorDecoder(unittest.TestCase):
-    def test_cross_language_python_encrypt_java_decrypt(self) -> None:
-        """
-        Proves exact byte-for-byte compatibility between backend RepeatingXorCipher (Python)
-        and Android runtime XorStreamDecoder (Java) using a real d8-compiled DEX payload.
-        """
+class TestJavaRuntimeAesGcmDecoder(unittest.TestCase):
+    def test_cross_language_python_encrypt_java_decrypt_and_package_binding(self) -> None:
         tc = discover_toolchain()
-        self.assertTrue(RUNTIME_DEX_PATH.is_file(), "runtime classes.dex must exist")
-        self.assertTrue(RUNTIME_JAVA_SRC.is_file(), "XorStreamDecoder.java must exist")
+        self.assertIsNotNone(tc.javac, "javac is required for runtime decoder verification")
+        self.assertTrue(RUNTIME_JAVA_SRC.is_file(), "AesGcmStreamDecoder.java must exist")
 
-        plain_dex = RUNTIME_DEX_PATH.read_bytes()
-        cipher = RepeatingXorCipher()
-        key = cipher.generate_key(37)  # non-power-of-two length
-
-        enc_buf = io.BytesIO()
-        res = cipher.encrypt_stream(io.BytesIO(plain_dex), enc_buf, key, chunk_size=1024)
-        encrypted_dex = enc_buf.getvalue()
+        engine = AesGcmEncryptionEngine(default_chunk_size=16384)
+        cipher = AesGcmDexCipher()
 
         with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            (t / "enc.bin").write_bytes(encrypted_dex)
-            (t / "key.bin").write_bytes(key)
-            (t / "expected.dex").write_bytes(plain_dex)
+            tmp_dir = Path(tmp)
+            apk = tmp_dir / "sample.apk"
+            build_sample_apk("single-dex", apk)
 
-            corrupted = bytearray(encrypted_dex)
-            corrupted[len(corrupted) // 2] ^= 0x40
-            (t / "corrupt.bin").write_bytes(bytes(corrupted))
+            import zipfile
+            with zipfile.ZipFile(apk, "r") as zf:
+                plain_dex = zf.read("classes.dex")
 
-            harness = t / "Harness.java"
+            pkg = "com.example.shielded"
+            gk = engine.generate_split_build_key(pkg, prefix="dex-gcm")
+            assert gk.share_a is not None and gk.share_b is not None
+
+            enc_buf = io.BytesIO()
+            res = cipher.encrypt_stream(
+                io.BytesIO(plain_dex), enc_buf, gk.key_bytes, chunk_size=4096, key_id=gk.key_id
+            )
+            enc_bytes = enc_buf.getvalue()
+
+            (tmp_dir / "plain.dex").write_bytes(plain_dex)
+            (tmp_dir / "enc.dat").write_bytes(enc_bytes)
+            (tmp_dir / "k_a.dat").write_bytes(gk.share_a)
+            (tmp_dir / "k_b.dat").write_bytes(gk.share_b)
+
+            corrupt = bytearray(enc_bytes)
+            corrupt[len(corrupt) // 2] ^= 0x01
+            (tmp_dir / "corrupt.dat").write_bytes(bytes(corrupt))
+
+            harness = tmp_dir / "Harness.java"
             harness.write_text(
                 f"""
-import com.apkshield.runtime.XorStreamDecoder;
-import java.io.ByteArrayInputStream;
+import com.apkshield.runtime.AesGcmStreamDecoder;
 import java.io.FileInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -66,67 +72,64 @@ import java.util.Arrays;
 public class Harness {{
     public static void main(String[] args) throws Exception {{
         Path dir = Path.of(args[0]);
-        byte[] key = Files.readAllBytes(dir.resolve("key.bin"));
-        byte[] expected = Files.readAllBytes(dir.resolve("expected.dex"));
-        String expEncHash = args[1];
-        String expPlainHash = args[2];
+        byte[] shareA = Files.readAllBytes(dir.resolve("k_a.dat"));
+        byte[] shareB = Files.readAllBytes(dir.resolve("k_b.dat"));
+        byte[] expected = Files.readAllBytes(dir.resolve("plain.dex"));
+        String pkg = "{pkg}";
+        String keyId = "{gk.key_id}";
 
-        // 1. Valid round-trip with small odd chunk size (513) to stress buffer boundaries.
+        byte[] masterKey = AesGcmStreamDecoder.deriveMasterKeyFromShares(shareA, shareB, pkg, keyId);
         byte[] decoded;
-        try (FileInputStream in = new FileInputStream(dir.resolve("enc.bin").toFile())) {{
-            decoded = XorStreamDecoder.decodeToBytes(
-                in, key, 513, expected.length, expEncHash, expPlainHash, true, "classes.dex");
+        try (FileInputStream in = new FileInputStream(dir.resolve("enc.dat").toFile())) {{
+            decoded = AesGcmStreamDecoder.decodeToBytes(
+                in, masterKey, keyId, {res.input_size}, "{res.output_sha256}", "{res.input_sha256}", true, true, "classes.dex");
         }}
         if (!Arrays.equals(expected, decoded)) {{
-            throw new AssertionError("Decoded bytes differ from original DEX!");
+            throw new AssertionError("Decoded DEX bytes do not match original.");
         }}
 
-        // 2. Corrupted payload must fail loudly with SecurityException.
-        boolean failed = false;
-        try (FileInputStream in = new FileInputStream(dir.resolve("corrupt.bin").toFile())) {{
-            XorStreamDecoder.decodeToBytes(
-                in, key, 513, expected.length, expEncHash, expPlainHash, true, "corrupt.dex");
+        // Repackaged app with different package name must fail GCM authentication!
+        boolean pkgFailed = false;
+        byte[] wrongPkgKey = AesGcmStreamDecoder.deriveMasterKeyFromShares(shareA, shareB, "com.evil.clone", keyId);
+        try (FileInputStream in = new FileInputStream(dir.resolve("enc.dat").toFile())) {{
+            AesGcmStreamDecoder.decodeToBytes(
+                in, wrongPkgKey, keyId, {res.input_size}, "{res.output_sha256}", "{res.input_sha256}", true, true, "classes.dex");
         }} catch (SecurityException ex) {{
-            failed = true;
+            pkgFailed = true;
         }}
-        if (!failed) {{
-            throw new AssertionError("Corrupted payload did not trigger SecurityException!");
-        }}
+        if (!pkgFailed) throw new AssertionError("Wrong package name did not fail GCM authentication.");
 
-        // 3. Empty key must fail loudly with IllegalArgumentException.
-        boolean emptyKeyFailed = false;
-        try {{
-            XorStreamDecoder.decodeToBytes(
-                new ByteArrayInputStream(new byte[16]), new byte[0], 513, 16, "", "", true, "empty");
-        }} catch (IllegalArgumentException ex) {{
-            emptyKeyFailed = true;
+        // 1-bit tampered payload must fail GCM authentication!
+        boolean tamperFailed = false;
+        try (FileInputStream in = new FileInputStream(dir.resolve("corrupt.dat").toFile())) {{
+            AesGcmStreamDecoder.decodeToBytes(
+                in, masterKey, keyId, {res.input_size}, "{res.output_sha256}", "{res.input_sha256}", true, true, "classes.dex");
+        }} catch (SecurityException ex) {{
+            tamperFailed = true;
         }}
-        if (!emptyKeyFailed) {{
-            throw new AssertionError("Empty key did not trigger IllegalArgumentException!");
-        }}
+        if (!tamperFailed) throw new AssertionError("Tampered payload did not fail GCM authentication.");
 
-        System.out.println("JAVA_RUNTIME_DECODER_OK");
+        System.out.println("JAVA_AES_GCM_DECODE_OK");
     }}
 }}
 """,
                 encoding="utf-8",
             )
 
-            cls_dir = t / "cls"
+            cls_dir = tmp_dir / "classes"
             cls_dir.mkdir()
-            subprocess.run(
+            cp = subprocess.run(
                 [tc.javac, "--release", "11", "-d", str(cls_dir), str(RUNTIME_JAVA_SRC), str(harness)],
-                check=True,
-                capture_output=True,
-                text=True,
+                capture_output=True, text=True, check=False,
             )
-            run = subprocess.run(
-                ["java", "-cp", str(cls_dir), "Harness", str(t), res.output_sha256, res.input_sha256],
-                check=True,
-                capture_output=True,
-                text=True,
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+
+            rp = subprocess.run(
+                ["java", "-cp", str(cls_dir), "Harness", str(tmp_dir)],
+                capture_output=True, text=True, check=False,
             )
-            self.assertIn("JAVA_RUNTIME_DECODER_OK", run.stdout)
+            self.assertEqual(rp.returncode, 0, rp.stderr + rp.stdout)
+            self.assertIn("JAVA_AES_GCM_DECODE_OK", rp.stdout)
 
 
 if __name__ == "__main__":

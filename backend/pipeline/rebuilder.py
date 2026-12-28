@@ -9,10 +9,12 @@ from typing import Callable
 from ..config import (
     SHIELD_ARSC_META_ASSET,
     SHIELD_ARSC_STRINGS_ASSET,
-    SHIELD_ASSETS_KEY_ASSET,
+    SHIELD_ASSETS_KEY_SHARE_A_ASSET,
+    SHIELD_ASSETS_KEY_SHARE_B_ASSET,
     SHIELD_ASSETS_MAP_ASSET,
     SHIELD_ASSETS_META_ASSET,
-    SHIELD_KEY_ASSET,
+    SHIELD_KEY_SHARE_A_ASSET,
+    SHIELD_KEY_SHARE_B_ASSET,
     SHIELD_MANIFEST_ASSET,
     SHIELD_PROTECTION_META_ASSET,
     discover_toolchain,
@@ -57,7 +59,7 @@ def rebuild_apk(
 ) -> Path:
     """
     Rebuilds APK preserving resources, assets, and native libraries, then runs zipalign.
-    Supports all independent combinations of DEX XOR, Manifest XOR, RESOURCES.ARSC, and Assets protection.
+    Supports all independent combinations of DEX AES-256-GCM, Manifest AES-256-GCM, RESOURCES.ARSC, and Assets protection.
     """
     copied_entries = 0
     skipped_dex = 0
@@ -114,10 +116,20 @@ def rebuild_apk(
             with assets_bundle.assets_map_path.open("rb") as src, zout.open(am_info, "w") as dst:
                 shutil.copyfileobj(src, dst, length=65536)
 
-            if assets_bundle.assets_key_path and assets_bundle.assets_key_path.is_file():
-                ak_info = zipfile.ZipInfo(SHIELD_ASSETS_KEY_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
-                ak_info.compress_type = zipfile.ZIP_STORED
-                with assets_bundle.assets_key_path.open("rb") as src, zout.open(ak_info, "w") as dst:
+            if (
+                assets_bundle.assets_share_a_path
+                and assets_bundle.assets_share_a_path.is_file()
+                and assets_bundle.assets_share_b_path
+                and assets_bundle.assets_share_b_path.is_file()
+            ):
+                aka_info = zipfile.ZipInfo(SHIELD_ASSETS_KEY_SHARE_A_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
+                aka_info.compress_type = zipfile.ZIP_STORED
+                with assets_bundle.assets_share_a_path.open("rb") as src, zout.open(aka_info, "w") as dst:
+                    shutil.copyfileobj(src, dst, length=65536)
+
+                akb_info = zipfile.ZipInfo(SHIELD_ASSETS_KEY_SHARE_B_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
+                akb_info.compress_type = zipfile.ZIP_STORED
+                with assets_bundle.assets_share_b_path.open("rb") as src, zout.open(akb_info, "w") as dst:
                     shutil.copyfileobj(src, dst, length=65536)
 
             ast_meta = zipfile.ZipInfo(SHIELD_ASSETS_META_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
@@ -169,10 +181,15 @@ def rebuild_apk(
             with bundle.manifest_json_path.open("rb") as src, zout.open(cfg_info, "w") as dst:
                 shutil.copyfileobj(src, dst, length=65536)
 
-            # Write DEX runtime key asset (required locally on device for offline ART decryption).
-            key_info = zipfile.ZipInfo(SHIELD_KEY_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
-            key_info.compress_type = zipfile.ZIP_STORED
-            with bundle.key_path.open("rb") as src, zout.open(key_info, "w") as dst:
+            # Write package-bound split key shares (never a raw master key.bin).
+            ka_info = zipfile.ZipInfo(SHIELD_KEY_SHARE_A_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
+            ka_info.compress_type = zipfile.ZIP_STORED
+            with bundle.share_a_path.open("rb") as src, zout.open(ka_info, "w") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
+
+            kb_info = zipfile.ZipInfo(SHIELD_KEY_SHARE_B_ASSET, date_time=(2024, 1, 1, 0, 0, 0))
+            kb_info.compress_type = zipfile.ZIP_STORED
+            with bundle.share_b_path.open("rb") as src, zout.open(kb_info, "w") as dst:
                 shutil.copyfileobj(src, dst, length=65536)
 
         if enable_manifest_protection and manifest_bundle is not None:

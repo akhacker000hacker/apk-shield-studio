@@ -11,9 +11,8 @@ from typing import Any, Callable
 
 from ..config import (
     DEFAULT_CHUNK_SIZE,
-    SHIELD_ASSETS_KEY_ASSET,
-    SHIELD_ASSETS_MAP_ASSET,
-    SHIELD_ASSETS_META_ASSET,
+    SHIELD_ASSETS_KEY_SHARE_A_RELATIVE,
+    SHIELD_ASSETS_KEY_SHARE_B_RELATIVE,
 )
 from ..crypto.asset_cipher import ALGO_AES_GCM, AssetAlgo, AssetEncryptionEngine
 from ..security import sha256_file
@@ -23,6 +22,7 @@ from .assets_scanner import (
     generate_protected_path,
     scan_apk_assets,
 )
+from .axml import parse_axml
 
 
 @dataclass
@@ -49,7 +49,8 @@ class AssetsProtectionBundle:
     items: list[ProtectedAssetItem]
     removed_original_paths: set[str]
     assets_map_path: Path
-    assets_key_path: Path | None  # Bundled inside APK only when runtime_decryption=True
+    assets_share_a_path: Path | None  # Bundled only when runtime_decryption=True
+    assets_share_b_path: Path | None  # Bundled only when runtime_decryption=True
     server_key_path: Path | None  # Strictly server-side copy (0600) for verification/shredding
     server_mapping_path: Path  # Full server-side mapping (0600)
     sanitized_meta_path: Path  # Embedded in assets/shield/assets_meta.json (no raw keys!)
@@ -116,7 +117,7 @@ def protect_apk_assets(
     Executes the complete Assets Content Hide & Encryption workflow:
     1. Scan assets/ recursively & inspect DEX/HTML/CSS/JS/native references.
     2. Generate unreadable directory structure (Unicode or safe ASCII).
-    3. Encrypt eligible asset files using streaming AES-256-GCM (or optional XOR).
+    3. Encrypt eligible asset files using streaming AES-256-GCM (authenticated encryption).
     4. Generate mapping table & sanitized metadata (no raw keys in API/UI/public meta).
     5. Preserve original paths when unmigrated native/DEX/dynamic references exist.
     """
@@ -141,23 +142,36 @@ def protect_apk_assets(
             f"{len(scan.detected_references)} reference(s), mode={mode_lbl}, algo={algorithm}.",
         )
 
+    package_name = ""
+    try:
+        with zipfile.ZipFile(input_apk_path, "r") as zf:
+            if "AndroidManifest.xml" in zf.namelist():
+                package_name = str(parse_axml(zf.read("AndroidManifest.xml")).extract_metadata().get("package_name") or "")
+    except Exception:
+        package_name = ""
+
     engine = AssetEncryptionEngine(algorithm=algorithm, default_chunk_size=DEFAULT_CHUNK_SIZE)
-    key_bundle = engine.generate_build_key(key_length=key_length) if encrypt_contents else None
+    key_bundle = engine.generate_build_key(package_name=package_name) if encrypt_contents else None
 
     server_key_path: Path | None = None
-    apk_key_path: Path | None = None
+    apk_share_a_path: Path | None = None
+    apk_share_b_path: Path | None = None
     if key_bundle is not None:
+        assert key_bundle.share_a is not None and key_bundle.share_b is not None
         server_key_path = server_keys_dir / "assets.key"
         server_key_path.write_bytes(key_bundle.key_bytes)
         server_key_path.chmod(0o600)
         if runtime_decryption:
-            apk_key_path = work_dir / "assets_key.bin"
-            apk_key_path.write_bytes(key_bundle.key_bytes)
-            apk_key_path.chmod(0o600)
+            apk_share_a_path = work_dir / "assets_k_a.dat"
+            apk_share_b_path = work_dir / "assets_k_b.dat"
+            apk_share_a_path.write_bytes(key_bundle.share_a)
+            apk_share_b_path.write_bytes(key_bundle.share_b)
+            apk_share_a_path.chmod(0o600)
+            apk_share_b_path.chmod(0o600)
         elif log:
             log(
                 "WARN",
-                "Runtime decryption disabled: asset key kept strictly server-side (not bundled in APK).",
+                "Runtime decryption disabled: asset key kept strictly server-side (shares not bundled in APK).",
             )
 
     used_paths: set[str] = set()
@@ -277,14 +291,16 @@ def protect_apk_assets(
 
     # Write runtime assets_map.json (NO raw key bytes!).
     runtime_map = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "algorithm": algorithm if encrypt_contents else "none",
         "securityClassification": engine.security_classification if encrypt_contents else "PATH_OBFUSCATION_ONLY",
         "encrypted": encrypt_contents,
         "verifyIntegrity": verify_integrity,
         "secureCache": secure_temp_cache,
         "chunkSize": DEFAULT_CHUNK_SIZE,
-        "keyAsset": "shield/assets_key.bin" if (encrypt_contents and runtime_decryption) else "",
+        "keyId": key_bundle.key_id if (key_bundle and runtime_decryption) else "",
+        "keyShareAAsset": SHIELD_ASSETS_KEY_SHARE_A_RELATIVE if (encrypt_contents and runtime_decryption) else "",
+        "keyShareBAsset": SHIELD_ASSETS_KEY_SHARE_B_RELATIVE if (encrypt_contents and runtime_decryption) else "",
         "keySha256": key_bundle.key_sha256 if (key_bundle and runtime_decryption) else "",
         "entries": map_entries,
     }
@@ -376,7 +392,8 @@ def protect_apk_assets(
         items=items,
         removed_original_paths=removed_originals,
         assets_map_path=assets_map_path,
-        assets_key_path=apk_key_path,
+        assets_share_a_path=apk_share_a_path,
+        assets_share_b_path=apk_share_b_path,
         server_key_path=server_key_path,
         server_mapping_path=server_mapping_path,
         sanitized_meta_path=sanitized_meta_path,

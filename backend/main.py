@@ -57,8 +57,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="APK Shield Studio API",
-    version="1.0.0",
-    description="APK XOR obfuscation, runtime decryption integration, signing, and verification platform.",
+    version="2.0.0",
+    description="APK AES-256-GCM authenticated encryption, runtime in-memory decryption, signing, and verification platform.",
     lifespan=lifespan,
 )
 
@@ -98,9 +98,9 @@ async def health():
         ],
         "samples": SAMPLE_TYPES,
         "security_notice": (
-            "Repeating-key XOR is obfuscation against casual static inspection only, "
-            "NOT strong cryptographic security. Live Android device/emulator execution "
-            "cannot be performed on this server."
+            "All payloads are encrypted with authenticated AES-256-GCM (256-bit key, 128-bit GCM tag, "
+            "package-bound split-share key derivation, no DEX magic in encrypted payloads). "
+            "Live Android device/emulator execution cannot be performed on this server."
         ),
     }
 

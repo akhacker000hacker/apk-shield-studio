@@ -103,9 +103,9 @@ class ProtectionSettings(BaseModel):
     assets_verify_integrity: bool = True
     assets_unicode_dirs: bool = False
     assets_ascii_compat_mode: bool = True
-    assets_algorithm: Literal["aes-256-gcm-chunked-v1", "xor-repeating-v1"] = "aes-256-gcm-chunked-v1"
-    algorithm: Literal["xor-repeating-v1"] = "xor-repeating-v1"
-    key_length: int = Field(default=32, ge=8, le=256)
+    assets_algorithm: Literal["aes-256-gcm-chunked-v1"] = "aes-256-gcm-chunked-v1"
+    algorithm: Literal["aes-256-gcm-chunked-v1"] = "aes-256-gcm-chunked-v1"
+    key_length: int = Field(default=32, ge=32, le=32)
     unique_key_per_build: bool = True
     runtime_integrity_verification: bool = True
     apk_signing: bool = True

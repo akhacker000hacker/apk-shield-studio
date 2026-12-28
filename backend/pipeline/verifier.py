@@ -8,19 +8,25 @@ from pathlib import Path
 from typing import Callable
 
 from ..config import (
-    DEFAULT_CHUNK_SIZE,
     RUNTIME_APPLICATION_CLASS,
     SHIELD_ARSC_META_ASSET,
     SHIELD_ARSC_STRINGS_ASSET,
     SHIELD_ASSETS_MAP_ASSET,
     SHIELD_ASSETS_META_ASSET,
-    SHIELD_KEY_ASSET,
+    SHIELD_KEY_SHARE_A_ASSET,
+    SHIELD_KEY_SHARE_B_ASSET,
     SHIELD_MANIFEST_ASSET,
     SHIELD_MANIFEST_PAYLOAD_ASSET,
     SHIELD_PROTECTION_META_ASSET,
     discover_toolchain,
 )
-from ..crypto import PayloadRecord, RepeatingXorCipher, XorEncryptionEngine
+from ..crypto import (
+    AesGcmDexCipher,
+    AesGcmEncryptionEngine,
+    PayloadRecord,
+    contains_dex_magic,
+    derive_master_key_from_shares,
+)
 from ..crypto.asset_cipher import AssetEncryptionEngine
 from ..models import ApkInspectionReport, VerificationCheck, VerificationReport
 from ..security import sha256_file
@@ -288,17 +294,24 @@ def verify_output_apk(
             )
         )
 
-    # 6. Encrypted payload round-trip integrity inside the final APK
+    # 6. Encrypted payload round-trip integrity & anti-DEX-parser verification inside final APK
     if enable_dex_protection:
         try:
-            cipher = RepeatingXorCipher()
+            cipher = AesGcmDexCipher()
             with zipfile.ZipFile(output_apk_path, "r") as zf:
+                leaked_dex = [n for n in names if re.match(r"^classes\d+\.dex$", n)]
+                if leaked_dex:
+                    raise ValueError(f"Unencrypted secondary DEX file(s) leaked in APK: {', '.join(sorted(leaked_dex))}")
                 cfg = json.loads(zf.read(SHIELD_MANIFEST_ASSET).decode("utf-8"))
-                key = zf.read(SHIELD_KEY_ASSET)
-                if not key:
-                    raise ValueError("Bundled key.bin is empty.")
+                share_a = zf.read(SHIELD_KEY_SHARE_A_ASSET)
+                share_b = zf.read(SHIELD_KEY_SHARE_B_ASSET)
+                if not share_a or not share_b:
+                    raise ValueError("Bundled split key shares are empty.")
+                pkg_name = str(cfg.get("packageName", ""))
+                key_id = str(cfg.get("keyId", ""))
+                key = derive_master_key_from_shares(share_a, share_b, pkg_name, key_id)
                 if len(key) != cfg.get("keyLength"):
-                    raise ValueError("Bundled key length does not match manifest.json.")
+                    raise ValueError("Derived AES-256 key length does not match manifest.json.")
 
                 payloads = cfg.get("payloads", [])
                 if len(payloads) != original_inspection.total_dex_files:
@@ -307,14 +320,19 @@ def verify_output_apk(
                     )
                 for p in payloads:
                     entry_name = f"assets/{p['assetPath']}"
+                    if entry_name.lower().endswith(".dex"):
+                        raise ValueError(f"Encrypted payload must not expose .dex extension: {entry_name}")
+                    raw_enc = zf.read(entry_name)
+                    if contains_dex_magic(raw_enc):
+                        raise ValueError(f"Plaintext DEX magic bytes detected inside encrypted payload: {entry_name}")
                     with zf.open(entry_name, "r") as enc_stream:
                         ok, reason = cipher.verify_payload_integrity(
                             enc_stream,
                             key,
+                            str(p.get("keyId", key_id)),
                             expected_plain_size=int(p["plainSize"]),
                             expected_enc_sha256=str(p["encryptedSha256"]),
                             expected_plain_sha256=str(p["plainSha256"]),
-                            chunk_size=int(cfg.get("chunkSize", DEFAULT_CHUNK_SIZE)),
                         )
                     if not ok:
                         raise ValueError(f"{p['originalName']}: {reason}")
@@ -322,7 +340,10 @@ def verify_output_apk(
                 VerificationCheck(
                     name="Protected DEX payload integrity",
                     status="pass",
-                    detail=f"All {len(payloads)} encrypted payload(s) decrypted cleanly with matching SHA-256 and DEX magic.",
+                    detail=(
+                        f"All {len(payloads)} AES-256-GCM payload(s) passed GHASH auth, SHA-256, DEX magic restore, "
+                        "and anti-parser checks (zero plaintext DEX magic, no leaked classes2.dex+)."
+                    ),
                 )
             )
         except Exception as exc:
@@ -347,12 +368,16 @@ def verify_output_apk(
                     timeout=20,
                     check=False,
                 )
-                if proc.returncode == 0 and "Lcom/apkshield/runtime/ShieldApplication;" in proc.stdout:
+                if (
+                    proc.returncode == 0
+                    and "Lcom/apkshield/runtime/ShieldApplication;" in proc.stdout
+                    and "Lcom/apkshield/runtime/AesGcmStreamDecoder;" in proc.stdout
+                ):
                     checks.append(
                         VerificationCheck(
                             name="Runtime stub DEX validation",
                             status="pass",
-                            detail="dexdump verified classes.dex contains com.apkshield.runtime.ShieldApplication.",
+                            detail="dexdump verified classes.dex contains ShieldApplication & AesGcmStreamDecoder.",
                         )
                     )
                 else:
@@ -360,7 +385,7 @@ def verify_output_apk(
                         VerificationCheck(
                             name="Runtime stub DEX validation",
                             status="fail",
-                            detail="dexdump did not find ShieldApplication in classes.dex.",
+                            detail="dexdump did not find ShieldApplication/AesGcmStreamDecoder in classes.dex.",
                         )
                     )
             except Exception as exc:
@@ -387,7 +412,7 @@ def verify_output_apk(
         try:
             if manifest_record is None or manifest_key_path is None or not manifest_key_path.is_file():
                 raise ValueError("Missing server-side manifest key or metadata record for verification.")
-            engine = XorEncryptionEngine(default_chunk_size=manifest_record.chunk_size)
+            engine = AesGcmEncryptionEngine(default_chunk_size=manifest_record.chunk_size)
             key_bytes = manifest_key_path.read_bytes()
             with zipfile.ZipFile(output_apk_path, "r") as zf:
                 if SHIELD_MANIFEST_PAYLOAD_ASSET not in zf.namelist():
@@ -401,11 +426,11 @@ def verify_output_apk(
                     ok, reason = engine.verify_encrypted_stream(
                         enc_stream,
                         key_bytes,
+                        manifest_record.key_id,
                         expected_size=manifest_record.original_size,
                         expected_enc_sha256=manifest_record.encrypted_sha256,
                         expected_plain_sha256=manifest_record.integrity_hash,
                         payload_type="manifest_axml",
-                        chunk_size=manifest_record.chunk_size,
                     )
                 if not ok:
                     raise ValueError(reason)
@@ -414,7 +439,7 @@ def verify_output_apk(
                     name="Protected AndroidManifest.xml payload integrity",
                     status="pass",
                     detail=(
-                        f"Encrypted payload verified (key_id={manifest_record.key_id}, "
+                        f"AES-256-GCM payload verified (key_id={manifest_record.key_id}, "
                         "restores exact compiled AXML matching SHA-256). Root manifest remains installable; key is server-side only."
                     ),
                 )
@@ -463,16 +488,16 @@ def verify_output_apk(
                         raise ValueError("Security check failed: raw ARSC string key leaked into arsc_meta.json.")
                     if SHIELD_ARSC_STRINGS_ASSET not in zf.namelist():
                         raise ValueError(f"Missing ARSC string companion payload: {SHIELD_ARSC_STRINGS_ASSET}")
-                    engine = XorEncryptionEngine(default_chunk_size=arsc_string_record.chunk_size)
+                    engine = AesGcmEncryptionEngine(default_chunk_size=arsc_string_record.chunk_size)
                     with zf.open(SHIELD_ARSC_STRINGS_ASSET, "r") as enc_s:
                         ok, reason = engine.verify_encrypted_stream(
                             enc_s,
                             s_key,
+                            arsc_string_record.key_id,
                             expected_size=arsc_string_record.original_size,
                             expected_enc_sha256=arsc_string_record.encrypted_sha256,
                             expected_plain_sha256=arsc_string_record.integrity_hash,
                             payload_type="binary",
-                            chunk_size=arsc_string_record.chunk_size,
                         )
                     if not ok:
                         raise ValueError(f"ARSC companion string payload check failed: {reason}")
@@ -555,7 +580,7 @@ def verify_output_apk(
 
                 engine = AssetEncryptionEngine(
                     algorithm=algo if is_enc else "aes-256-gcm-chunked-v1",  # type: ignore[arg-type]
-                    default_chunk_size=int(amap.get("chunkSize", DEFAULT_CHUNK_SIZE)),
+                    default_chunk_size=int(amap.get("chunkSize", 65536)),
                 )
                 for e in entries:
                     prot_zip = f"assets/{e['protectedPath']}"
@@ -570,7 +595,7 @@ def verify_output_apk(
                                 expected_plain_size=int(e["originalSize"]),
                                 expected_plain_sha256=str(e["integrityHash"]),
                                 expected_enc_sha256=str(e["encryptedSha256"]),
-                                chunk_size=int(amap.get("chunkSize", DEFAULT_CHUNK_SIZE)),
+                                chunk_size=int(amap.get("chunkSize", 65536)),
                             )
                         if not ok:
                             raise ValueError(f"Asset decrypt verification failed ({e['originalPath']}): {reason}")

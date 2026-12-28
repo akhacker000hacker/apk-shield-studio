@@ -841,9 +841,9 @@
       assets_verify_integrity: $("opt-assets-verify").checked,
       assets_unicode_dirs: $("opt-assets-unicode").checked,
       assets_ascii_compat_mode: $("opt-assets-ascii").checked,
-      assets_algorithm: $("opt-assets-algo").value || "aes-256-gcm-chunked-v1",
-      algorithm: "xor-repeating-v1",
-      key_length: parseInt($("opt-key-length").value, 10) || 32,
+      assets_algorithm: "aes-256-gcm-chunked-v1",
+      algorithm: "aes-256-gcm-chunked-v1",
+      key_length: 32,
       unique_key_per_build: $("opt-unique-key").checked,
       runtime_integrity_verification: $("opt-integrity").checked,
       apk_signing: apkSigning,
@@ -1018,14 +1018,14 @@
         assetsBadge.textContent = "Disabled";
         assetsBadge.className = "pill pill-not_performed";
       } else {
-        const algoLabel = $("opt-assets-algo").value === "xor-repeating-v1" ? "XOR" : "AES-GCM";
+        const algoLabel = "AES-256-GCM";
         const dirLabel = $("opt-assets-unicode").checked && !$("opt-assets-ascii").checked ? "Unicode" : "ASCII";
         assetsBadge.textContent = $("opt-assets-encrypt").checked ? `${algoLabel} • ${dirLabel}` : `Hide • ${dirLabel}`;
         assetsBadge.className = "pill pill-pass";
       }
 
-      const anyXor = dexOn || manifestOn || (arscOn && $("opt-arsc-strings").checked);
-      $("key-length-row").classList.toggle("hidden", !anyXor);
+      const anyEnc = dexOn || manifestOn || (arscOn && $("opt-arsc-strings").checked);
+      $("key-length-row").classList.toggle("hidden", !anyEnc);
       $("xor-manifest-compat-note").classList.toggle("hidden", !manifestOn);
 
       const badge = $("xor-protection-badge");
@@ -1034,15 +1034,15 @@
       let badgeCls = "pill pill-not_performed";
 
       if (dexOn && manifestOn) {
-        statusText = "DEX + Manifest XOR";
-        restoreText = "Runtime ClassLoader + Pre-install rebuild";
+        statusText = "DEX + Manifest AES-256-GCM";
+        restoreText = "InMemoryDexClassLoader + Pre-install rebuild";
         badgeCls = "pill pill-pass";
       } else if (dexOn) {
-        statusText = "DEX XOR Only";
-        restoreText = "Runtime ClassLoader";
+        statusText = "DEX AES-256-GCM";
+        restoreText = "InMemoryDexClassLoader (API 26+)";
         badgeCls = "pill pill-pass";
       } else if (manifestOn) {
-        statusText = "Manifest XOR Only";
+        statusText = "Manifest AES-256-GCM";
         restoreText = "Pre-install rebuild";
         badgeCls = "pill pill-info";
       }
@@ -1051,8 +1051,8 @@
       badge.className = badgeCls;
       $("xor-stat-status").textContent = statusText;
       $("xor-stat-restore").textContent = restoreText;
-      $("xor-stat-keymode").textContent = $("opt-unique-key").checked ? "Unique per build" : "Static";
-      $("xor-stat-integrity").textContent = $("opt-integrity").checked ? "Enabled" : "Disabled";
+      $("xor-stat-keymode").textContent = $("opt-unique-key").checked ? "256-bit • Package-bound split shares" : "256-bit • Fixed";
+      $("xor-stat-integrity").textContent = $("opt-integrity").checked ? "128-bit GHASH + AAD + SHA-256" : "GHASH only";
 
       const signOn = $("opt-signing").checked;
       $("signing-box").classList.toggle("hidden", !signOn);

@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>APK Shield Studio — DEX XOR Protection &amp; Runtime Decryption Platform</title>
+  <title>APK Shield Studio — AES-256-GCM APK Encryption &amp; Runtime Decryption Platform</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2322ff7a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E" />
-  <meta name="description" content="Inspect Android APKs, apply configurable streaming XOR obfuscation to DEX payloads, integrate a runtime loader, rebuild, sign, and verify output APKs." />
+  <meta name="description" content="Inspect Android APKs, apply authenticated AES-256-GCM encryption to DEX payloads, manifests, resources, and assets with package-bound split-share keys and in-memory ART loading." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -24,7 +24,7 @@
         </div>
         <div class="brand-text">
           <h1>APK Shield Studio</h1>
-          <span class="brand-subtitle">DEX Obfuscation &amp; Runtime Pipeline</span>
+          <span class="brand-subtitle">AES-256-GCM Encryption &amp; Runtime Pipeline</span>
         </div>
       </div>
 
@@ -33,11 +33,11 @@
           <span class="status-dot" id="toolchain-dot"></span>
           <span id="toolchain-label">Checking SDK...</span>
         </div>
-        <span class="disclaimer-tag">XOR = Obfuscation Only</span>
+        <span class="disclaimer-tag">AES-256-GCM • AEAD</span>
       </div>
     </header>
 
-    <!-- Honest Security Disclaimer Banner -->
+    <!-- Honest Security Architecture Banner -->
     <div class="security-banner" role="note">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
         <circle cx="12" cy="12" r="10"></circle>
@@ -45,8 +45,8 @@
         <line x1="12" y1="16" x2="12.01" y2="16"></line>
       </svg>
       <span>
-        Repeating-key XOR is <strong>obfuscation against casual static inspection</strong>, not strong cryptographic security.
-        It does not make an APK impossible to reverse engineer. APKs are never executed on the server; files auto-expire after <span id="retention-label">60</span> minutes.
+        All payloads use authenticated <strong>AES-256-GCM</strong> (256-bit key, 128-bit GHASH tag, package-bound split key shares, zero DEX magic in encrypted files).
+        Static DEX parsers cannot inspect encrypted payloads; on-device API 26+ loads DEX in memory. Note: offline APKs must carry key shares for ART startup, so rooted runtime memory dumping remains theoretically possible. Files auto-expire after <span id="retention-label">60</span> minutes.
       </span>
     </div>
 
@@ -216,16 +216,16 @@
           <div class="settings-grid">
             <div class="xor-section-card" id="xor-section-card">
               <div class="xor-section-header">
-                <h3>XOR ENCRYPTION</h3>
-                <span class="pill pill-pass" id="xor-protection-badge">DEX XOR Only</span>
+                <h3>AES-256-GCM ENCRYPTION</h3>
+                <span class="pill pill-pass" id="xor-protection-badge">DEX AES-256-GCM</span>
               </div>
 
               <label class="xor-option-row" for="opt-enable-dex">
                 <input type="checkbox" id="opt-enable-dex" class="xor-check" checked />
                 <div class="toggle-copy">
-                  <span class="toggle-title">DEX XOR Protection</span>
+                  <span class="toggle-title">DEX AES-256-GCM Encryption</span>
                   <span class="toggle-desc">
-                    Dynamically detects and encrypts every <code>classes*.dex</code> payload with runtime ClassLoader restoration and multidex order preservation.
+                    Encrypts every <code>classes*.dex</code> with authenticated AES-256-GCM into opaque <code>.dat</code> payloads (zero DEX magic) with package-bound split key shares and in-memory ART loading on API 26+.
                   </span>
                 </div>
               </label>
@@ -233,9 +233,9 @@
               <label class="xor-option-row" for="opt-enable-manifest">
                 <input type="checkbox" id="opt-enable-manifest" class="xor-check" />
                 <div class="toggle-copy">
-                  <span class="toggle-title">AndroidManifest.xml XOR Protection</span>
+                  <span class="toggle-title">AndroidManifest.xml AES-256-GCM Encryption</span>
                   <span class="toggle-desc">
-                    Encrypts the compiled <code>AndroidManifest.xml</code> into a separate protected payload with a server-side key for pre-install restoration.
+                    Encrypts the compiled <code>AndroidManifest.xml</code> into a separate authenticated payload with a server-side 256-bit key for pre-install restoration.
                     The root manifest stays valid so Android Package Manager can parse &amp; install the APK.
                   </span>
                 </div>
@@ -244,15 +244,15 @@
               <div class="xor-status-box" id="xor-status-box">
                 <dl class="kv-list mono">
                   <dt>Algorithm</dt>
-                  <dd id="xor-stat-algo">Repeating-key XOR (xor-repeating-v1)</dd>
-                  <dt>Key mode</dt>
-                  <dd id="xor-stat-keymode">Unique per build</dd>
-                  <dt>Integrity check</dt>
-                  <dd id="xor-stat-integrity">Enabled</dd>
+                  <dd id="xor-stat-algo">AES-256-GCM (aes-256-gcm-chunked-v1)</dd>
+                  <dt>Key derivation</dt>
+                  <dd id="xor-stat-keymode">256-bit • Package-bound split shares</dd>
+                  <dt>Auth &amp; integrity</dt>
+                  <dd id="xor-stat-integrity">128-bit GHASH + AAD + SHA-256</dd>
                   <dt>Restoration</dt>
-                  <dd id="xor-stat-restore">Runtime ClassLoader</dd>
+                  <dd id="xor-stat-restore">InMemoryDexClassLoader (API 26+)</dd>
                   <dt>Status</dt>
-                  <dd id="xor-stat-status" class="accent-text">DEX XOR Only</dd>
+                  <dd id="xor-stat-status" class="accent-text">DEX AES-256-GCM</dd>
                 </dl>
                 <p class="xor-compat-note hidden" id="xor-manifest-compat-note">
                   Runtime manifest decryption is not possible on Android because Package Manager parses <code>AndroidManifest.xml</code> before app startup.
@@ -273,7 +273,7 @@
                 <div class="toggle-copy">
                   <span class="toggle-title">Enable Advanced RESOURCES.ARSC Protection</span>
                   <span class="toggle-desc">
-                    Obfuscate resource entry names and file paths while keeping <code>resources.arsc</code> valid and Android-installable (never replaced with raw XOR ciphertext).
+                    Obfuscate resource entry names and file paths while keeping <code>resources.arsc</code> valid and Android-installable (never replaced with raw ciphertext).
                   </span>
                 </div>
               </label>
@@ -290,8 +290,8 @@
                 <label class="xor-option-row arsc-sub-row" for="opt-arsc-strings">
                   <input type="checkbox" id="opt-arsc-strings" class="xor-check" />
                   <div class="toggle-copy">
-                    <span class="toggle-title">B. Eligible String Value Obfuscation</span>
-                    <span class="toggle-desc">Analyzes string values, skips format/URL/manifest/styled entries, and stores eligible strings in a reversible XOR companion payload (live UI strings stay readable).</span>
+                    <span class="toggle-title">B. Eligible String Value Protection</span>
+                    <span class="toggle-desc">Analyzes string values, skips format/URL/manifest/styled entries, and stores eligible strings in a reversible AES-256-GCM companion payload (live UI strings stay readable).</span>
                   </div>
                 </label>
 
@@ -325,7 +325,7 @@
                 <div class="toggle-copy">
                   <span class="toggle-title">Enable Assets Content Hide &amp; Encryption</span>
                   <span class="toggle-desc">
-                    Encrypt APK <code>assets/</code> files, relocate into unreadable nested directories, randomize filenames, and generate <code>ProtectedAssetManager</code> mapping metadata.
+                    Encrypt APK <code>assets/</code> files with AES-256-GCM, relocate into unreadable nested directories, randomize filenames, and generate <code>ProtectedAssetManager</code> mapping metadata.
                   </span>
                 </div>
               </label>
@@ -334,11 +334,10 @@
                 <div class="select-row" style="padding: 4px 6px;">
                   <div class="toggle-copy">
                     <span class="toggle-title">Asset encryption algorithm</span>
-                    <span class="toggle-desc">AES-256-GCM provides authenticated confidentiality &amp; integrity; XOR is obfuscation only.</span>
+                    <span class="toggle-desc">Authenticated AES-256-GCM only (128-bit GHASH tag, per-file derived key &amp; AAD).</span>
                   </div>
                   <select id="opt-assets-algo" class="input-select mono">
-                    <option value="aes-256-gcm-chunked-v1" selected>AES-256-GCM (Recommended)</option>
-                    <option value="xor-repeating-v1">Repeating-Key XOR (Obfuscation)</option>
+                    <option value="aes-256-gcm-chunked-v1" selected>AES-256-GCM (Enforced)</option>
                   </select>
                 </div>
 
@@ -352,7 +351,7 @@
                 </label>
                 <label class="xor-option-row arsc-sub-row" for="opt-assets-encrypt">
                   <input type="checkbox" id="opt-assets-encrypt" class="xor-check" checked />
-                  <div class="toggle-copy"><span class="toggle-title">Encrypt asset contents</span></div>
+                  <div class="toggle-copy"><span class="toggle-title">Encrypt asset contents (AES-256-GCM)</span></div>
                 </label>
                 <label class="xor-option-row arsc-sub-row" for="opt-assets-runtime">
                   <input type="checkbox" id="opt-assets-runtime" class="xor-check" checked />
@@ -383,14 +382,11 @@
 
             <div class="select-row" id="key-length-row">
               <div class="toggle-copy">
-                <span class="toggle-title">Key length (bytes)</span>
-                <span class="toggle-desc">CSPRNG-generated key length for repeating-key XOR stream.</span>
+                <span class="toggle-title">AES key size</span>
+                <span class="toggle-desc">Fixed 256-bit (32-byte) CSPRNG key derived via package-bound SHA-256 split shares.</span>
               </div>
-              <select id="opt-key-length" class="input-select mono">
-                <option value="16">16 bytes</option>
-                <option value="32" selected>32 bytes</option>
-                <option value="64">64 bytes</option>
-                <option value="128">128 bytes</option>
+              <select id="opt-key-length" class="input-select mono" disabled>
+                <option value="32" selected>256-bit (32 bytes)</option>
               </select>
             </div>
 
@@ -541,7 +537,7 @@
           <div class="key-meta-box hidden" id="key-meta-box">
             <div class="sub-header">
               <h3>Key &amp; Protection Metadata (No Raw Keys)</h3>
-              <span class="warn-chip">OBFUSCATION_ONLY</span>
+              <span class="pill pill-pass">AEAD • AES-256-GCM</span>
             </div>
             <dl class="kv-list mono" id="key-meta-list"></dl>
 
@@ -570,7 +566,7 @@
             <div class="restore-copy">
               <div class="restore-title">Pre-Install Manifest Restoration</div>
               <div class="restore-sub">
-                Decrypts <code>AndroidManifest.axml.xor</code> with the isolated server-side key, verifies SHA-256, restores the original compiled manifest, and re-signs a fresh installable APK.
+                Decrypts <code>AndroidManifest.axml.gcm</code> with the isolated server-side 256-bit key, verifies GHASH auth &amp; SHA-256, restores the original compiled manifest, and re-signs a fresh installable APK.
               </div>
               <div class="restore-result hidden mono" id="manifest-restore-result"></div>
             </div>
@@ -682,7 +678,7 @@
     </main>
 
     <footer class="footer">
-      <span>APK Shield Studio — Transparent DEX Obfuscation &amp; Runtime Architecture</span>
+      <span>APK Shield Studio — AES-256-GCM Authenticated Encryption &amp; In-Memory ART Runtime</span>
       <span class="mono">No fake security scores • Real Android SDK build &amp; verification pipeline</span>
     </footer>
   </div>

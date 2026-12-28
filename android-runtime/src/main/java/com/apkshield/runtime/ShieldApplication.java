@@ -10,16 +10,19 @@ import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 
 /**
- * Runtime wrapper Application injected by APK Shield Studio.
+ * Hardened runtime wrapper Application injected by APK Shield Studio.
  *
  * Responsibilities:
- * 1. Read assets/shield/manifest.json and assets/shield/key.bin.
- * 2. Fail fast (never silently continue) if metadata, key, or DEX integrity checks fail.
- * 3. Restore and attach protected DEX payloads before original app classes are loaded.
- * 4. Instantiate and delegate lifecycle calls to the original Application class when declared.
+ * 1. Read assets/shield/manifest.json and split key shares (k_a.dat, k_b.dat).
+ * 2. Derive the package-bound 256-bit AES-GCM master key using base.getPackageName().
+ * 3. Fail fast (never silently continue) if package binding, GCM auth tag, or SHA-256 fails.
+ * 4. Decrypt and attach protected DEX payloads (in-memory on API 26+!) before app classes load.
+ * 5. Zero all key share and master key byte arrays promptly after use.
+ * 6. Instantiate and delegate lifecycle calls to the original Application class when declared.
  */
 public class ShieldApplication extends Application {
     private ShieldConfig config;
@@ -30,32 +33,50 @@ public class ShieldApplication extends Application {
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
 
+        byte[] shareA = null;
+        byte[] shareB = null;
+        byte[] masterKey = null;
+
         try {
             String configJson = readAssetText(base, ShieldConfig.ASSET_CONFIG_PATH);
             config = ShieldConfig.parse(configJson);
             ShieldLogger.setDebugEnabled(config.debugLogging);
             ShieldLogger.i("Initializing APK Shield Runtime (algorithm=" + config.algorithm + ").");
 
-            byte[] key = readAssetBytes(base, config.keyAsset);
-            if (key.length == 0) {
-                throw new SecurityException("Protection key asset is empty.");
-            }
-            if (config.keyLength != key.length) {
+            String actualPkg = base.getPackageName();
+            if (config.packageName != null && !config.packageName.isEmpty()
+                    && !config.packageName.equals(actualPkg)) {
                 throw new SecurityException(
-                        "Protection key length mismatch: expected=" + config.keyLength + ", actual=" + key.length);
+                        "Package binding mismatch: expected=" + config.packageName + ", actual=" + actualPkg);
+            }
+
+            shareA = readAssetBytes(base, config.keyShareAAsset);
+            shareB = readAssetBytes(base, config.keyShareBAsset);
+            if (shareA.length == 0 || shareB.length == 0) {
+                throw new SecurityException("Protection key shares are missing or empty.");
+            }
+
+            masterKey = AesGcmStreamDecoder.deriveMasterKeyFromShares(
+                    shareA, shareB, actualPkg, config.keyId);
+            if (masterKey.length != AesGcmStreamDecoder.KEY_LEN_BYTES) {
+                throw new SecurityException("Derived AES-256 key length mismatch.");
             }
             if (config.integrityVerification && !config.keySha256.isEmpty()) {
-                String actualKeyHash = XorStreamDecoder.sha256Hex(key);
+                String actualKeyHash = AesGcmStreamDecoder.sha256Hex(masterKey);
                 if (!config.keySha256.equalsIgnoreCase(actualKeyHash)) {
-                    throw new SecurityException("Protection key integrity check failed (SHA-256 mismatch).");
+                    throw new SecurityException("Derived key integrity check failed (SHA-256 mismatch).");
                 }
             }
 
-            try {
-                DexLoaderBridge.loadAndAttachPayloads(base, config, key);
-            } finally {
-                java.util.Arrays.fill(key, (byte) 0);
-            }
+            DexLoaderBridge.loadAndAttachPayloads(base, config, masterKey);
+
+            // Wipe key shares and derived master key immediately before initializing app components.
+            Arrays.fill(shareA, (byte) 0);
+            Arrays.fill(shareB, (byte) 0);
+            Arrays.fill(masterKey, (byte) 0);
+            shareA = null;
+            shareB = null;
+            masterKey = null;
 
             // Initialize ProtectedAssetManager if encrypted assets metadata is bundled.
             ProtectedAssetManager.initializeIfPresent(base);
@@ -71,6 +92,10 @@ public class ShieldApplication extends Application {
                 throw (RuntimeException) t;
             }
             throw new RuntimeException("APK Shield Runtime initialization failed: " + t.getMessage(), t);
+        } finally {
+            if (shareA != null) Arrays.fill(shareA, (byte) 0);
+            if (shareB != null) Arrays.fill(shareB, (byte) 0);
+            if (masterKey != null) Arrays.fill(masterKey, (byte) 0);
         }
     }
 
@@ -84,7 +109,6 @@ public class ShieldApplication extends Application {
             try {
                 replaceApplicationReferences(delegateApp);
             } catch (Throwable t) {
-                // Log clearly; lifecycle delegation still proceeds safely.
                 ShieldLogger.e("Warning: unable to replace internal Application references.", t);
             }
             ShieldLogger.d("Delegating onCreate() to " + delegateApp.getClass().getName());
@@ -151,10 +175,6 @@ public class ShieldApplication extends Application {
         return app;
     }
 
-    /**
-     * Updates LoadedApk.mApplication and ActivityThread references so components calling
-     * Context.getApplicationContext() observe the original Application instance.
-     */
     @SuppressWarnings("unchecked")
     private void replaceApplicationReferences(Application realApp) throws Exception {
         Context base = getBaseContext();

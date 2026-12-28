@@ -15,7 +15,7 @@ from .config import (
     JOBS_DIR,
     WORKER_THREADS,
 )
-from .crypto import OBFUSCATION_NOTICE, PayloadRecord
+from .crypto import STRONG_CRYPTO_NOTICE, PayloadRecord
 from .models import (
     STAGE_LABELS,
     STAGE_PERCENT,
@@ -352,7 +352,7 @@ class JobManager:
                 )
             else:
                 extracted = []
-                record.add_log("INFO", JobStage.EXTRACTING.value, "DEX XOR protection disabled; original DEX files will be preserved untouched.")
+                record.add_log("INFO", JobStage.EXTRACTING.value, "DEX AES-256-GCM protection disabled; original DEX files will be preserved untouched.")
 
             # Stage 4: Encrypting selected payloads (DEX, Manifest, and/or RESOURCES.ARSC independently)
             record.set_stage(JobStage.ENCRYPTING, status="processing")
@@ -373,7 +373,6 @@ class JobManager:
                     input_apk_path=record.input_apk_path,
                     work_dir=work_dir / "manifest_protected",
                     server_keys_dir=server_keys_dir,
-                    key_length=settings.key_length,
                     chunk_size=DEFAULT_CHUNK_SIZE,
                     log=make_logger(JobStage.ENCRYPTING),
                 )
@@ -398,7 +397,7 @@ class JobManager:
                     )
                 )
             else:
-                record.add_log("INFO", JobStage.ENCRYPTING.value, "AndroidManifest.xml XOR protection disabled.")
+                record.add_log("INFO", JobStage.ENCRYPTING.value, "AndroidManifest.xml AES-256-GCM protection disabled.")
 
             if settings.enable_arsc_protection:
                 if not inspection.has_resources_arsc:
@@ -479,9 +478,9 @@ class JobManager:
             # Build sanitized metadata summary (NEVER contains raw encryption key bytes).
             combined_meta = KeyMetadataSummary(
                 algorithm=settings.algorithm,
-                security_classification="OBFUSCATION_ONLY",
-                security_notice=OBFUSCATION_NOTICE,
-                key_length=settings.key_length,
+                security_classification="AUTHENTICATED_ENCRYPTION",
+                security_notice=STRONG_CRYPTO_NOTICE,
+                key_length=32,
                 key_id=bundle.key_id if bundle else (manifest_bundle.key_id if manifest_bundle else None),
                 key_sha256=bundle.key_sha256 if bundle else None,
                 dex_key_id=bundle.key_id if bundle else None,
@@ -505,10 +504,10 @@ class JobManager:
                 protection_meta_path = work_dir / "protection_meta.json"
                 # Sanitized copy stored inside APK assets/shield/protection_meta.json (zero raw keys).
                 sanitized_export = {
-                    "schemaVersion": 1,
+                    "schemaVersion": 2,
                     "algorithm": settings.algorithm,
-                    "securityClassification": "OBFUSCATION_ONLY",
-                    "securityNotice": OBFUSCATION_NOTICE,
+                    "securityClassification": "AUTHENTICATED_ENCRYPTION",
+                    "securityNotice": STRONG_CRYPTO_NOTICE,
                     "dexProtected": settings.enable_dex_protection,
                     "manifestProtected": settings.enable_manifest_protection,
                     "arscProtected": settings.enable_arsc_protection,
@@ -530,7 +529,7 @@ class JobManager:
                 record.add_log(
                     "INFO",
                     JobStage.GENERATING_RUNTIME.value,
-                    "Runtime DEX stub not needed (DEX XOR protection disabled).",
+                    "Runtime DEX stub not needed (DEX AES-256-GCM protection disabled).",
                 )
 
             # Stage 6: Rebuilding APK
@@ -563,7 +562,7 @@ class JobManager:
             if settings.enable_dex_protection:
                 suffix_parts.append("shielded")
             if settings.enable_manifest_protection:
-                suffix_parts.append("manifest-xor")
+                suffix_parts.append("manifest-gcm")
             if settings.enable_arsc_protection:
                 suffix_parts.append("arsc-obf")
             if settings.enable_assets_protection:
@@ -685,9 +684,10 @@ class JobManager:
             record.add_log("ERROR", JobStage.FAILED.value, f"Pipeline failed: {err_msg}")
             self._persist_audit(record, "failed")
         finally:
-            # Remove intermediate working artifacts (including DEX key copy) once final APK is built.
-            if (work_dir / "protected" / "key.bin").exists():
-                shred_and_remove_file(work_dir / "protected" / "key.bin")
+            # Remove intermediate working artifacts (including split key share copies) once final APK is built.
+            for tmp_share in (work_dir / "protected" / "k_a.dat", work_dir / "protected" / "k_b.dat"):
+                if tmp_share.exists():
+                    shred_and_remove_file(tmp_share)
             safe_rmtree(work_dir)
 
     def restore_job_manifest(
@@ -709,7 +709,7 @@ class JobManager:
         if protected_apk is None or not protected_apk.is_file():
             raise ValueError("Protected APK is not available.")
         if manifest_key is None or not manifest_key.is_file() or manifest_rec is None:
-            raise ValueError("Manifest XOR protection was not enabled or server-side key has expired.")
+            raise ValueError("Manifest AES-256-GCM protection was not enabled or server-side key has expired.")
 
         restore_work = record.job_dir / "restore_work"
         if restore_work.exists():

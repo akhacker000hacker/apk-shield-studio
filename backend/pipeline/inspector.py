@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 
 from ..config import RUNTIME_APPLICATION_CLASS, SHIELD_MANIFEST_ASSET, discover_toolchain
-from ..crypto.xor_cipher import is_valid_dex_magic
+from ..crypto.aes_gcm_cipher import is_valid_dex_magic
 from ..models import ApkInspectionReport, CompatibilityWarning, DexFileInfo
 from ..security import sha256_file, validate_apk_zip_safety
 

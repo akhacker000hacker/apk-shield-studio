@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..config import RUNTIME_APPLICATION_CLASS, RUNTIME_DEX_PATH
-from ..crypto.xor_cipher import is_valid_dex_magic
+from ..crypto.aes_gcm_cipher import is_valid_dex_magic
 from .axml import parse_axml
 
 

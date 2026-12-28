@@ -155,7 +155,7 @@ class TestPipelineE2E(unittest.TestCase):
 
                 settings = {
                     "enable_dex_protection": True,
-                    "algorithm": "xor-repeating-v1",
+                    "algorithm": "aes-256-gcm-chunked-v1",
                     "key_length": 32,
                     "unique_key_per_build": True,
                     "runtime_integrity_verification": True,
@@ -197,9 +197,17 @@ class TestPipelineE2E(unittest.TestCase):
                         self.assertNotIn("classes2.dex", names)
                         self.assertNotIn("classes3.dex", names)
                         self.assertIn("assets/shield/manifest.json", names)
-                        self.assertIn("assets/shield/key.bin", names)
+                        self.assertIn("assets/shield/k_a.dat", names)
+                        self.assertIn("assets/shield/k_b.dat", names)
+                        self.assertNotIn("assets/shield/key.bin", names)
                         cfg = json.loads(zf.read("assets/shield/manifest.json").decode("utf-8"))
+                        self.assertEqual(cfg["algorithm"], "aes-256-gcm-chunked-v1")
                         self.assertEqual(len(cfg["payloads"]), expected_dex)
+                        for p in cfg["payloads"]:
+                            self.assertTrue(p["assetPath"].endswith(".dat"))
+                            raw_enc = zf.read(f"assets/{p['assetPath']}")
+                            self.assertNotIn(b"dex\n035\x00", raw_enc)
+                            self.assertNotIn(b"dex\n039\x00", raw_enc)
                         if sample_type == "custom-app":
                             self.assertEqual(
                                 cfg["originalApplication"],
@@ -241,8 +249,8 @@ class TestPipelineE2E(unittest.TestCase):
 
             settings = {
                 "enable_dex_protection": True,
-                "algorithm": "xor-repeating-v1",
-                "key_length": 64,
+                "algorithm": "aes-256-gcm-chunked-v1",
+                "key_length": 32,
                 "unique_key_per_build": True,
                 "runtime_integrity_verification": True,
                 "apk_signing": True,

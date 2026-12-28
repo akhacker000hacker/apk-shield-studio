@@ -12,7 +12,7 @@ from ..config import (
     SHIELD_MANIFEST_PAYLOAD_ASSET,
     discover_toolchain,
 )
-from ..crypto import PayloadRecord, XorEncryptionEngine, is_valid_axml_header
+from ..crypto import AesGcmEncryptionEngine, PayloadRecord, is_valid_axml_header
 from ..security import sha256_file
 from .axml import parse_axml
 from .signer import sign_apk
@@ -21,9 +21,9 @@ from .signer import sign_apk
 MANIFEST_COMPATIBILITY_NOTICE = (
     "Android Package Manager must parse AndroidManifest.xml during APK installation, "
     "before application runtime starts. Therefore, the APK keeps a valid installable "
-    "AndroidManifest.xml at its root while the XOR-protected copy of the original compiled "
+    "AndroidManifest.xml at its root while the AES-256-GCM encrypted copy of the original compiled "
     "manifest is stored separately for pre-install restoration and verification. "
-    "The manifest encryption key is stored strictly server-side (never inside the APK or API responses)."
+    "The 256-bit manifest encryption key is stored strictly server-side (never inside the APK or API responses)."
 )
 
 
@@ -44,14 +44,12 @@ def protect_manifest_payload(
     input_apk_path: Path,
     work_dir: Path,
     server_keys_dir: Path,
-    key_length: int = 32,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     log: Callable[[str, str], None] | None = None,
 ) -> ManifestProtectionBundle:
     """
-    Extracts the original compiled AndroidManifest.xml, applies streaming repeating-key XOR
-    using a unique per-build server-side key, verifies round-trip integrity, and prepares
-    the encrypted payload asset without breaking APK installability.
+    Extracts the original compiled AndroidManifest.xml, encrypts it with authenticated
+    AES-256-GCM using a unique per-build 256-bit server-side key, and verifies round-trip integrity.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     server_keys_dir.mkdir(parents=True, exist_ok=True)
@@ -78,20 +76,19 @@ def protect_manifest_payload(
     if not is_valid_axml_header(header):
         raise ValueError("AndroidManifest.xml is not a valid compiled binary XML (AXML) file.")
 
-    # Confirm manifest parses cleanly before protecting it.
     meta = parse_axml(orig_manifest_path.read_bytes()).extract_metadata()
     source_meta["package_name"] = meta.get("package_name")
     source_meta["application_class"] = meta.get("application_class")
 
-    engine = XorEncryptionEngine(default_chunk_size=chunk_size)
-    gen_key = engine.generate_build_key(key_length=key_length, prefix="manifest")
+    engine = AesGcmEncryptionEngine(default_chunk_size=chunk_size)
+    gen_key = engine.generate_build_key(prefix="manifest-gcm")
 
-    # Save key STRICTLY server-side (never bundled into the APK or exposed in API/UI).
+    # Save 256-bit key STRICTLY server-side (never bundled into the APK or exposed in API/UI).
     key_path = server_keys_dir / "manifest.key"
     key_path.write_bytes(gen_key.key_bytes)
     key_path.chmod(0o600)
 
-    enc_path = work_dir / "AndroidManifest.axml.xor"
+    enc_path = work_dir / "AndroidManifest.axml.gcm"
     record = engine.encrypt_file(
         orig_manifest_path,
         enc_path,
@@ -104,22 +101,22 @@ def protect_manifest_payload(
         restoration_method="pre_install_rebuild",
         source_meta=source_meta,
         chunk_size=chunk_size,
+        allow_empty=False,
     )
 
-    # Remove plaintext temporary extraction promptly.
     orig_manifest_path.unlink(missing_ok=True)
 
     if log:
         log(
             "INFO",
-            f"Protected AndroidManifest.xml -> {SHIELD_MANIFEST_PAYLOAD_ASSET} "
+            f"AES-256-GCM protected AndroidManifest.xml -> {SHIELD_MANIFEST_PAYLOAD_ASSET} "
             f"(key_id={gen_key.key_id}, size={record.protected_size:,} bytes, "
             f"sha256={record.encrypted_sha256[:12]}...)",
         )
         log(
             "WARN",
             "Root AndroidManifest.xml remains valid/installable for Android Package Manager. "
-            "Manifest encryption key is stored strictly server-side for pre-install restoration.",
+            "Manifest AES-256-GCM key is stored strictly server-side for pre-install restoration.",
         )
 
     return ManifestProtectionBundle(
@@ -150,12 +147,7 @@ def restore_manifest_apk(
     log: Callable[[str, str], None] | None = None,
 ) -> dict[str, object]:
     """
-    Pre-install restoration workflow:
-    1. Extract encrypted manifest payload from protected APK.
-    2. Decrypt using the isolated server-side key.
-    3. Verify exact SHA-256, size, and AXML header integrity.
-    4. Rebuild APK with restored original compiled AndroidManifest.xml (and strip manifest_payload).
-    5. Align and re-sign so the restored APK is installable on Android.
+    Pre-install restoration workflow using AES-256-GCM authenticated decryption.
     """
     if not protected_apk_path.is_file():
         raise FileNotFoundError("Protected APK file not found.")
@@ -163,7 +155,7 @@ def restore_manifest_apk(
         raise FileNotFoundError("Server-side manifest key is unavailable or expired.")
 
     work_dir.mkdir(parents=True, exist_ok=True)
-    enc_manifest_path = work_dir / "extracted.axml.xor"
+    enc_manifest_path = work_dir / "extracted.axml.gcm"
     restored_manifest_path = work_dir / "restored_AndroidManifest.xml"
 
     with zipfile.ZipFile(protected_apk_path, "r") as zf:
@@ -175,15 +167,15 @@ def restore_manifest_apk(
             shutil.copyfileobj(src, dst, length=manifest_record.chunk_size)
 
     key_bytes = manifest_key_path.read_bytes()
-    engine = XorEncryptionEngine(default_chunk_size=manifest_record.chunk_size)
+    engine = AesGcmEncryptionEngine(default_chunk_size=manifest_record.chunk_size)
     dec_res = engine.decrypt_file(
         enc_manifest_path,
         restored_manifest_path,
         key_bytes,
+        manifest_record.key_id,
         expected_record=manifest_record,
     )
 
-    # Confirm restored binary XML parses cleanly.
     restored_bytes = restored_manifest_path.read_bytes()
     restored_meta = parse_axml(restored_bytes).extract_metadata()
 

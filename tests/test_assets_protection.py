@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.config import discover_toolchain
-from backend.crypto.asset_cipher import ALGO_AES_GCM, ALGO_XOR, AssetEncryptionEngine
+from backend.crypto.asset_cipher import ALGO_AES_GCM, AssetEncryptionEngine
 from backend.pipeline.assets_scanner import scan_apk_assets
 from tests.test_pipeline_e2e import HttpSession
 
@@ -194,7 +194,7 @@ class TestAssetsProtection(unittest.TestCase):
             time.sleep(0.15)
         self.fail(f"Job {job_id} timed out")
 
-    def test_cross_language_python_encrypt_java_decrypt_aes_and_xor(self) -> None:
+    def test_cross_language_python_encrypt_java_decrypt_aes_gcm(self) -> None:
         tc = discover_toolchain()
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -261,14 +261,14 @@ public class AssetHarness {
             )
             _run([
                 tc.javac, "--release", "11", "-d", str(cls_dir),
-                str(RUNTIME_JAVA_DIR / "XorStreamDecoder.java"),
+                str(RUNTIME_JAVA_DIR / "AesGcmStreamDecoder.java"),
                 str(RUNTIME_JAVA_DIR / "AssetCipherDecoder.java"),
                 str(harness),
             ])
 
-            for algo in (ALGO_AES_GCM, ALGO_XOR):
+            for algo in (ALGO_AES_GCM,):
                 engine = AssetEncryptionEngine(algorithm=algo, default_chunk_size=16384)
-                kb = engine.generate_build_key()
+                kb = engine.generate_build_key("com.example.assetstest")
                 for name in ("empty_file.bin", "config.json", "db/sample.db", "data/large_blob.bin"):
                     sub = t / f"{algo}_{Path(name).name}"
                     sub.mkdir(exist_ok=True)
@@ -315,7 +315,7 @@ public class AssetHarness {
             # (label, dex_on, mf_on, arsc_on, algo, runtime_dec, unicode_dirs, ascii_compat)
             ("aes_ascii", False, False, False, ALGO_AES_GCM, True, False, True),
             ("aes_unicode", False, False, False, ALGO_AES_GCM, True, True, False),
-            ("xor_vault_no_runtime_key", False, False, False, ALGO_XOR, False, False, True),
+            ("aes_vault_no_runtime_key", False, False, False, ALGO_AES_GCM, False, False, True),
             ("all_four_systems_combined", True, True, True, ALGO_AES_GCM, True, False, True),
         ]
         for label, dex_on, mf_on, arsc_on, algo, rt_dec, uni, asc in scenarios:
@@ -348,7 +348,7 @@ public class AssetHarness {
                     "assets_unicode_dirs": uni,
                     "assets_ascii_compat_mode": asc,
                     "assets_algorithm": algo,
-                    "algorithm": "xor-repeating-v1",
+                    "algorithm": "aes-256-gcm-chunked-v1",
                     "key_length": 32,
                     "unique_key_per_build": True,
                     "runtime_integrity_verification": True,
@@ -390,11 +390,15 @@ public class AssetHarness {
                     tf.flush()
                     with zipfile.ZipFile(tf.name, "r") as zf:
                         names = set(zf.namelist())
-                        # Vault mode MUST NOT bundle assets_key.bin in the APK!
+                        # Vault mode MUST NOT bundle split shares in the APK!
                         if rt_dec:
-                            self.assertIn("assets/shield/assets_key.bin", names)
+                            self.assertIn("assets/shield/assets_k_a.dat", names)
+                            self.assertIn("assets/shield/assets_k_b.dat", names)
                         else:
-                            self.assertNotIn("assets/shield/assets_key.bin", names)
+                            self.assertNotIn("assets/shield/assets_k_a.dat", names)
+                            self.assertNotIn("assets/shield/assets_k_b.dat", names)
+                        self.assertNotIn("assets/shield/assets_key.bin", names)
+                        self.assertNotIn("assets/shield/key.bin", names)
                         # Unreferenced asset (e.g. notes.txt) MUST be removed from original path
                         self.assertNotIn("assets/notes.txt", names)
                         # Native / DEX / dynamic referenced assets MUST be safely preserved!

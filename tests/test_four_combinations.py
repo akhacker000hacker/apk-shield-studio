@@ -39,7 +39,7 @@ class TestFourProtectionCombinations(unittest.TestCase):
         settings = {
             "enable_dex_protection": dex_on,
             "enable_manifest_protection": manifest_on,
-            "algorithm": "xor-repeating-v1",
+            "algorithm": "aes-256-gcm-chunked-v1",
             "key_length": 32,
             "unique_key_per_build": True,
             "runtime_integrity_verification": True,
@@ -77,7 +77,7 @@ class TestFourProtectionCombinations(unittest.TestCase):
                 names = set(zf.namelist())
                 self.assertIn("classes.dex", names)
                 self.assertNotIn("assets/shield/manifest.json", names)
-                self.assertNotIn("assets/shield/manifest_payload/AndroidManifest.axml.xor", names)
+                self.assertNotIn("assets/shield/manifest_payload/AndroidManifest.axml.gcm", names)
                 self.assertNotIn("assets/shield/protection_meta.json", names)
         self.client.request("DELETE", f"/api/jobs/{job_id}")
 
@@ -104,10 +104,16 @@ class TestFourProtectionCombinations(unittest.TestCase):
             tf.flush()
             with zipfile.ZipFile(tf.name, "r") as zf:
                 names = set(zf.namelist())
-                self.assertIn("assets/shield/payloads/p_000.bin", names)
-                self.assertIn("assets/shield/payloads/p_001.bin", names)
-                self.assertIn("assets/shield/payloads/p_002.bin", names)
-                self.assertNotIn("assets/shield/manifest_payload/AndroidManifest.axml.xor", names)
+                payload_names = sorted(n for n in names if n.startswith("assets/shield/payloads/") and n.endswith(".dat"))
+                self.assertEqual(len(payload_names), 3)
+                self.assertIn("assets/shield/k_a.dat", names)
+                self.assertIn("assets/shield/k_b.dat", names)
+                self.assertNotIn("assets/shield/key.bin", names)
+                self.assertNotIn("classes2.dex", names)
+                self.assertNotIn("classes3.dex", names)
+                for pn in payload_names:
+                    self.assertNotIn(b"dex\n035\x00", zf.read(pn))
+                self.assertNotIn("assets/shield/manifest_payload/AndroidManifest.axml.gcm", names)
                 self.assertIn("assets/shield/protection_meta.json", names)
         self.client.request("DELETE", f"/api/jobs/{job_id}")
 
@@ -139,7 +145,7 @@ class TestFourProtectionCombinations(unittest.TestCase):
                 self.assertIn("classes.dex", names)
                 self.assertNotIn("assets/shield/manifest.json", names)
                 self.assertNotIn("assets/shield/key.bin", names)
-                self.assertIn("assets/shield/manifest_payload/AndroidManifest.axml.xor", names)
+                self.assertIn("assets/shield/manifest_payload/AndroidManifest.axml.gcm", names)
                 self.assertIn("assets/shield/protection_meta.json", names)
                 orig_root_mf_hash = hashlib.sha256(zf.read("AndroidManifest.xml")).hexdigest()
 
@@ -156,7 +162,7 @@ class TestFourProtectionCombinations(unittest.TestCase):
             tf.flush()
             with zipfile.ZipFile(tf.name, "r") as zf:
                 names = set(zf.namelist())
-                self.assertNotIn("assets/shield/manifest_payload/AndroidManifest.axml.xor", names)
+                self.assertNotIn("assets/shield/manifest_payload/AndroidManifest.axml.gcm", names)
                 actual_mf_hash = hashlib.sha256(zf.read("AndroidManifest.xml")).hexdigest()
                 self.assertEqual(actual_mf_hash, orig_root_mf_hash)
 

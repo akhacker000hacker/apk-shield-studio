@@ -16,10 +16,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -28,22 +27,16 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Centralized runtime asset manager for APK Shield Studio.
- *
- * Responsibilities:
- * - Resolve original logical asset paths (e.g., "config.json") to obfuscated protected paths.
- * - Decrypt protected payloads via AssetCipherDecoder (AES-256-GCM or optional XOR).
- * - Verify integrity before returning streams or private cached files.
- * - Provide InputStream access, private temporary file access (safe for SQLite),
- *   directory listing, and WebView WebResourceResponse interception.
- * - Thread-safe concurrent access using per-path locks.
+ * Uses AES-256-GCM authenticated decryption exclusively with package-bound split-share key derivation.
  */
 public final class ProtectedAssetManager {
     public static final String ASSET_MAP_PATH = "shield/assets_map.json";
-    public static final String ASSET_KEY_PATH = "shield/assets_key.bin";
+    public static final String ASSET_KEY_SHARE_A = "shield/assets_k_a.dat";
+    public static final String ASSET_KEY_SHARE_B = "shield/assets_k_b.dat";
     private static final String CACHE_DIR_NAME = "shield_assets";
 
     private static volatile boolean initialized = false;
-    private static volatile String algorithm = AssetCipherDecoder.ALGO_AES_GCM;
+    private static volatile String algorithm = AesGcmStreamDecoder.ALGO_AES_GCM;
     private static volatile boolean verifyIntegrity = true;
     private static volatile boolean secureCacheEnabled = true;
     private static volatile boolean encrypted = true;
@@ -53,8 +46,8 @@ public final class ProtectedAssetManager {
     private static final ConcurrentHashMap<String, Object> pathLocks = new ConcurrentHashMap<>();
 
     public static final class Entry {
-        public final String originalPath;  // Relative to assets/, e.g. "images/logo.png"
-        public final String protectedPath; // Relative to assets/, e.g. "ۦۖ۫/a81f02.bin"
+        public final String originalPath;
+        public final String protectedPath;
         public final String fileType;
         public final long originalSize;
         public final String algorithm;
@@ -109,22 +102,34 @@ public final class ProtectedAssetManager {
         }
         String jsonText = readAssetText(context, ASSET_MAP_PATH);
         JSONObject root = new JSONObject(jsonText);
-        algorithm = root.optString("algorithm", AssetCipherDecoder.ALGO_AES_GCM);
+        algorithm = root.optString("algorithm", AesGcmStreamDecoder.ALGO_AES_GCM);
+        if (!AesGcmStreamDecoder.ALGO_AES_GCM.equals(algorithm)) {
+            throw new SecurityException("Unsupported asset encryption algorithm: " + algorithm);
+        }
         verifyIntegrity = root.optBoolean("verifyIntegrity", true);
         secureCacheEnabled = root.optBoolean("secureCache", true);
         encrypted = root.optBoolean("encrypted", true);
         chunkSize = root.optInt("chunkSize", 65536);
 
         if (encrypted) {
-            String keyAsset = root.optString("keyAsset", ASSET_KEY_PATH);
-            byte[] key = readAssetBytes(context, keyAsset);
-            if (key.length == 0) {
-                throw new SecurityException("Protected asset key file is empty: " + keyAsset);
+            String keyId = root.optString("keyId", "");
+            String shareAAsset = root.optString("keyShareAAsset", ASSET_KEY_SHARE_A);
+            String shareBAsset = root.optString("keyShareBAsset", ASSET_KEY_SHARE_B);
+            byte[] shareA = readAssetBytes(context, shareAAsset);
+            byte[] shareB = readAssetBytes(context, shareBAsset);
+            byte[] key;
+            try {
+                key = AesGcmStreamDecoder.deriveMasterKeyFromShares(
+                        shareA, shareB, context.getPackageName(), keyId);
+            } finally {
+                Arrays.fill(shareA, (byte) 0);
+                Arrays.fill(shareB, (byte) 0);
             }
             String expKeySha = root.optString("keySha256", "");
             if (verifyIntegrity && !expKeySha.isEmpty()) {
-                String actualKeySha = XorStreamDecoder.sha256Hex(key);
+                String actualKeySha = AesGcmStreamDecoder.sha256Hex(key);
                 if (!expKeySha.equalsIgnoreCase(actualKeySha)) {
+                    Arrays.fill(key, (byte) 0);
                     throw new SecurityException("Asset key SHA-256 verification failed.");
                 }
             }
@@ -149,7 +154,7 @@ public final class ProtectedAssetManager {
         }
         entryMap = Collections.unmodifiableMap(map);
         initialized = true;
-        ShieldLogger.i("ProtectedAssetManager initialized (" + map.size() + " protected asset(s)).");
+        ShieldLogger.i("ProtectedAssetManager initialized (" + map.size() + " AES-256-GCM asset(s)).");
     }
 
     public static InputStream open(Context context, String logicalPath) throws IOException {
@@ -157,7 +162,6 @@ public final class ProtectedAssetManager {
         String norm = normalizeAssetPath(logicalPath);
         Entry entry = entryMap.get(norm);
         if (entry == null) {
-            // Fall back to regular AssetManager for unmigrated/skipped assets.
             return context.getAssets().open(norm);
         }
         if (!entry.isEncrypted) {
@@ -181,10 +185,6 @@ public final class ProtectedAssetManager {
         }
     }
 
-    /**
-     * Decrypts a protected asset into app-private cacheDir (never external storage) and returns
-     * the File handle. Suitable for SQLiteDatabase.openDatabase() and large streaming reads.
-     */
     public static File openAsTempFile(Context context, String logicalPath) throws IOException {
         ensureInit(context);
         String norm = normalizeAssetPath(logicalPath);
@@ -199,7 +199,7 @@ public final class ProtectedAssetManager {
             if (!cacheDir.exists() && !cacheDir.mkdirs()) {
                 throw new IOException("Unable to create private asset cache directory.");
             }
-            String safeHash = XorStreamDecoder.sha256Hex(norm.getBytes(StandardCharsets.UTF_8)).substring(0, 16);
+            String safeHash = AesGcmStreamDecoder.sha256Hex(norm.getBytes(StandardCharsets.UTF_8)).substring(0, 16);
             String ext = extractExtension(norm);
             File target = new File(cacheDir, safeHash + ext);
 
@@ -245,10 +245,6 @@ public final class ProtectedAssetManager {
         }
     }
 
-    /**
-     * Lists logical child entries under dirPath by merging protected mapping entries with
-     * any remaining native AssetManager entries.
-     */
     public static String[] list(Context context, String dirPath) throws IOException {
         ensureInit(context);
         String prefix = normalizeAssetPath(dirPath);
@@ -274,10 +270,6 @@ public final class ProtectedAssetManager {
         return children.toArray(new String[0]);
     }
 
-    /**
-     * Intercepts WebView asset requests (`file:///android_asset/...`) and serves decrypted
-     * content with accurate MIME types while preserving relative paths and navigation.
-     */
     public static WebResourceResponse interceptWebViewRequest(Context context, String url) {
         if (url == null) {
             return null;

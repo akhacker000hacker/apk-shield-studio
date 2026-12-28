@@ -1,21 +1,37 @@
-from .base import CipherResult, DexCipher, get_cipher, list_ciphers
-from .xor_cipher import RepeatingXorCipher, is_valid_dex_magic
-from .xor_engine import (
-    OBFUSCATION_NOTICE,
+from .aes_gcm_cipher import AesGcmDexCipher, is_valid_dex_magic
+from .aes_gcm_engine import (
+    ALGO_AES_GCM,
+    KEY_LEN_BYTES,
+    STRONG_CRYPTO_NOTICE,
+    AesGcmEncryptionEngine,
+    GeneratedKey,
     PayloadRecord,
-    XorEncryptionEngine,
+    build_chunk_aad,
+    build_chunk_nonce,
+    contains_dex_magic,
+    derive_file_key,
+    derive_master_key_from_shares,
     generate_key_id,
     is_valid_axml_header,
     is_valid_xml_header,
 )
+from .base import CipherResult, DexCipher, get_cipher, list_ciphers
 
 __all__ = [
+    "ALGO_AES_GCM",
+    "KEY_LEN_BYTES",
+    "STRONG_CRYPTO_NOTICE",
+    "AesGcmDexCipher",
+    "AesGcmEncryptionEngine",
     "CipherResult",
     "DexCipher",
-    "OBFUSCATION_NOTICE",
+    "GeneratedKey",
     "PayloadRecord",
-    "RepeatingXorCipher",
-    "XorEncryptionEngine",
+    "build_chunk_aad",
+    "build_chunk_nonce",
+    "contains_dex_magic",
+    "derive_file_key",
+    "derive_master_key_from_shares",
     "generate_key_id",
     "get_cipher",
     "is_valid_axml_header",
