@@ -410,37 +410,39 @@ def verify_output_apk(
     # 7b. Protected AndroidManifest.xml payload integrity & pre-install restoration check
     if enable_manifest_protection:
         try:
+            from .manifest_protector import decrypt_manifest_backup
+            from ..crypto import is_valid_axml_header
+
             if manifest_record is None or manifest_key_path is None or not manifest_key_path.is_file():
                 raise ValueError("Missing server-side manifest key or metadata record for verification.")
-            engine = AesGcmEncryptionEngine(default_chunk_size=manifest_record.chunk_size)
             key_bytes = manifest_key_path.read_bytes()
             with zipfile.ZipFile(output_apk_path, "r") as zf:
                 if SHIELD_MANIFEST_PAYLOAD_ASSET not in zf.namelist():
-                    raise ValueError(f"Missing encrypted manifest payload: {SHIELD_MANIFEST_PAYLOAD_ASSET}")
+                    raise ValueError(f"Missing encrypted manifest backup: {SHIELD_MANIFEST_PAYLOAD_ASSET}")
                 if SHIELD_PROTECTION_META_ASSET not in zf.namelist():
                     raise ValueError(f"Missing protection metadata file: {SHIELD_PROTECTION_META_ASSET}")
                 meta_text = zf.read(SHIELD_PROTECTION_META_ASSET).decode("utf-8")
                 if key_bytes.hex() in meta_text.lower():
                     raise ValueError("Security check failed: raw manifest key detected inside protection_meta.json.")
-                with zf.open(SHIELD_MANIFEST_PAYLOAD_ASSET, "r") as enc_stream:
-                    ok, reason = engine.verify_encrypted_stream(
-                        enc_stream,
-                        key_bytes,
-                        manifest_record.key_id,
-                        expected_size=manifest_record.original_size,
-                        expected_enc_sha256=manifest_record.encrypted_sha256,
-                        expected_plain_sha256=manifest_record.integrity_hash,
-                        payload_type="manifest_axml",
-                    )
-                if not ok:
-                    raise ValueError(reason)
+                enc_blob = zf.read(SHIELD_MANIFEST_PAYLOAD_ASSET)
+                if is_valid_axml_header(enc_blob[:8]):
+                    raise ValueError("Security check failed: encrypted manifest backup exposed plaintext AXML header.")
+                decrypt_manifest_backup(
+                    enc_blob,
+                    key_bytes,
+                    manifest_record.key_id,
+                    expected_original_size=manifest_record.original_size,
+                    expected_plain_sha256=manifest_record.integrity_hash,
+                    expected_enc_sha256=manifest_record.encrypted_sha256,
+                )
             checks.append(
                 VerificationCheck(
                     name="Protected AndroidManifest.xml payload integrity",
                     status="pass",
                     detail=(
-                        f"AES-256-GCM payload verified (key_id={manifest_record.key_id}, "
-                        "restores exact compiled AXML matching SHA-256). Root manifest remains installable; key is server-side only."
+                        f"AES-256-GCM backup verified (key_id={manifest_record.key_id}, format=APKSG1 v1, "
+                        "32B key / 12B nonce / 16B tag; restores exact compiled AXML matching SHA-256). "
+                        "Root manifest remains installable; key is server-side only."
                     ),
                 )
             )

@@ -73,7 +73,9 @@ class JobRecord:
     verification: VerificationReport | None = None
     output_apk_path: Path | None = None
     manifest_key_path: Path | None = None
+    manifest_backup_map_path: Path | None = None
     manifest_record: PayloadRecord | None = None
+    manifest_report: dict[str, Any] | None = None
     manifest_restoration: ManifestRestorationReport | None = None
     restored_apk_path: Path | None = None
     arsc_preview: dict[str, Any] | None = None
@@ -144,6 +146,7 @@ class JobRecord:
                 arsc_report=self.arsc_report,
                 assets_preview=self.assets_preview,
                 assets_report=self.assets_report,
+                manifest_report=self.manifest_report,
                 download_ready=download_ready,
                 download_url=f"/api/jobs/{self.job_id}/download" if download_ready else None,
                 manifest_restore_ready=manifest_restore_ready,
@@ -259,6 +262,7 @@ class JobManager:
             record.manifest_restoration = None
             record.restored_apk_path = None
             record.manifest_record = None
+            record.manifest_report = None
             record.arsc_report = None
             record.assets_report = None
             record.status = "queued"
@@ -269,6 +273,7 @@ class JobManager:
         # Remove any stale server-side keys/mappings from a prior build on this job.
         for stale in (
             record.manifest_key_path,
+            record.manifest_backup_map_path,
             record.arsc_string_key_path,
             record.arsc_mapping_path,
             record.assets_key_path,
@@ -277,6 +282,7 @@ class JobManager:
             if stale is not None:
                 shred_and_remove_file(stale)
         record.manifest_key_path = None
+        record.manifest_backup_map_path = None
         record.arsc_string_key_path = None
         record.arsc_mapping_path = None
         record.assets_key_path = None
@@ -378,7 +384,9 @@ class JobManager:
                 )
                 with record.lock:
                     record.manifest_key_path = manifest_bundle.key_path
+                    record.manifest_backup_map_path = manifest_bundle.backup_map_path
                     record.manifest_record = manifest_bundle.record
+                    record.manifest_report = dict(manifest_bundle.report_dict)
                 mrec = manifest_bundle.record
                 all_entries.append(
                     ProtectionEntryMetadata(
@@ -631,6 +639,17 @@ class JobManager:
                     assets_bundle.report_dict["apk_signature_status"] = checks_map.get(
                         "APK signature verification", "not_performed"
                     )
+                if manifest_bundle is not None:
+                    badging_st = checks_map.get("aapt2 badging validation", "not_performed")
+                    manifest_bundle.report_dict["tool_compatibility"]["aapt2_dump_badging"] = (
+                        "pass" if badging_st == "pass" else ("fail" if badging_st == "fail" else "not_tested")
+                    )
+                    manifest_bundle.report_dict["visible_in_root_manifest"]["dex_runtime_wrapper_injected"] = bool(
+                        settings.enable_dex_protection
+                    )
+                    manifest_bundle.report_dict["encrypted_backup"]["exact_byte_restoration_verified"] = (
+                        checks_map.get("Protected AndroidManifest.xml payload integrity") == "pass"
+                    )
                 with record.lock:
                     record.verification = verification
                     record.output_apk_path = final_apk_path if verification.verified else None
@@ -638,6 +657,8 @@ class JobManager:
                         record.arsc_report = dict(arsc_bundle.report_dict)
                     if assets_bundle is not None:
                         record.assets_report = dict(assets_bundle.report_dict)
+                    if manifest_bundle is not None:
+                        record.manifest_report = dict(manifest_bundle.report_dict)
                 if not verification.verified:
                     raise RuntimeError("Output APK failed verification checks. Download withheld.")
             else:
@@ -779,6 +800,7 @@ class JobManager:
             self._jobs.pop(job_id, None)
         for p in (
             record.manifest_key_path,
+            record.manifest_backup_map_path,
             record.arsc_string_key_path,
             record.arsc_mapping_path,
             record.assets_key_path,
@@ -800,6 +822,7 @@ class JobManager:
         for rec in removed:
             for p in (
                 rec.manifest_key_path,
+                rec.manifest_backup_map_path,
                 rec.arsc_string_key_path,
                 rec.arsc_mapping_path,
                 rec.assets_key_path,

@@ -213,6 +213,7 @@ class JobResponse(BaseModel):
     arsc_report: dict[str, Any] | None = None
     assets_preview: dict[str, Any] | None = None
     assets_report: dict[str, Any] | None = None
+    manifest_report: dict[str, Any] | None = None
     download_ready: bool = False
     download_url: str | None = None
     manifest_restore_ready: bool = False

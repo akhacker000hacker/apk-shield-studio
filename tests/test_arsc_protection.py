@@ -449,7 +449,7 @@ class TestArscProtectionUnitAndE2E(unittest.TestCase):
                             re_arsc = parse_arsc(zf.read("resources.arsc"))
                             self.assertIn("dyn_lookup_target", re_arsc.packages[0].key_strings.strings)
 
-                # If Manifest XOR was also enabled, verify restoration still works seamlessly!
+                # If Manifest AES-256-GCM was also enabled, verify restoration still works seamlessly!
                 if mf_on:
                     rc, rdata = self.client.post_multipart(f"/api/jobs/{job_id}/restore-manifest")
                     self.assertEqual(rc, 200, str(rdata))
